@@ -1,0 +1,98 @@
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Http\Controllers\Controller;
+use App\Models\DigiflazzProduct;
+use App\Models\Transaction;
+use App\Services\PushNotificationService;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Log;
+
+class DigiflazzWebhookController extends Controller
+{
+    public function handle(Request $request, PushNotificationService $pushNotificationService): JsonResponse
+    {
+        $data = $request->input('data', []);
+
+        Log::info('Digiflazz webhook received', ['data' => $data]);
+
+        $refId = $data['ref_id'] ?? null;
+        $status = $data['status'] ?? null;
+        $serialNumber = $data['sn'] ?? $data['serial_number'] ?? null;
+
+        if (!$refId || !$status) {
+            return response()->json(['message' => 'Invalid payload'], 400);
+        }
+
+        $transaction = Transaction::where('order_id', $refId)->first();
+
+        if (!$transaction) {
+            Log::warning('Digiflazz webhook: transaction not found', ['ref_id' => $refId]);
+            return response()->json(['message' => 'Transaction not found'], 404);
+        }
+
+        if ($transaction->status === 'completed') {
+            return response()->json(['message' => 'Already processed']);
+        }
+
+        if ($status === 'Sukses') {
+            $transaction->update([
+                'status' => 'completed',
+                'provider_ref' => $serialNumber,
+            ]);
+
+            // Award coins from product
+            $skuCode = $data['buyer_sku_code'] ?? null;
+            if ($skuCode) {
+                $product = DigiflazzProduct::where('buyer_sku_code', $skuCode)->first();
+                if ($product && $product->coins_reward > 0) {
+                    $transaction->user->increment('coins', $product->coins_reward);
+                }
+            }
+
+            Log::info('Digiflazz transaction completed', [
+                'transaction_id' => $transaction->id,
+                'ref_id' => $refId,
+                'sn' => $serialNumber,
+            ]);
+
+            $pushNotificationService->sendToUser(
+                $transaction->user,
+                'Transaksi berhasil',
+                $transaction->name . ' berhasil diproses',
+                'ppob',
+                '#43A047',
+                [
+                    'type' => 'ppob_completed',
+                    'transaction_id' => (string) $transaction->id,
+                ]
+            );
+        } elseif ($status === 'Gagal') {
+            // Refund balance
+            $transaction->user->increment('balance', $transaction->amount);
+            $transaction->update(['status' => 'failed']);
+
+            Log::info('Digiflazz transaction failed, refunded', [
+                'transaction_id' => $transaction->id,
+                'ref_id' => $refId,
+                'amount_refunded' => $transaction->amount,
+            ]);
+
+            $pushNotificationService->sendToUser(
+                $transaction->user,
+                'Transaksi gagal',
+                $transaction->name . ' gagal. Saldo dikembalikan.',
+                'ppob',
+                '#E53935',
+                [
+                    'type' => 'ppob_failed',
+                    'transaction_id' => (string) $transaction->id,
+                ]
+            );
+        }
+
+        return response()->json(['message' => 'OK']);
+    }
+}

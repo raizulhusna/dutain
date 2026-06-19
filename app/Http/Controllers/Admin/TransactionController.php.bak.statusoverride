@@ -1,0 +1,92 @@
+<?php
+
+namespace App\Http\Controllers\Admin;
+
+use App\Http\Controllers\Controller;
+use App\Models\Transaction;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+
+class TransactionController extends Controller
+{
+    public function index(Request $request)
+    {
+        $query = Transaction::with('user');
+
+        if ($search = $request->get('search')) {
+            $query->where(function ($q) use ($search) {
+                $q->where('name', 'like', "%{$search}%")
+                    ->orWhere('description', 'like', "%{$search}%")
+                    ->orWhere('order_id', 'like', "%{$search}%")
+                    ->orWhere('customer_no', 'like', "%{$search}%")
+                    ->orWhereHas('user', fn ($uq) => $uq->where('name', 'like', "%{$search}%"));
+            });
+        }
+
+        if ($type = $request->get('type')) {
+            $query->where('type', $type);
+        }
+
+        if ($category = $request->get('category')) {
+            $query->where('category', $category);
+        }
+
+        if ($status = $request->get('status')) {
+            $query->where('status', $status);
+        }
+
+        if ($dateFrom = $request->get('date_from')) {
+            $query->whereDate('created_at', '>=', $dateFrom);
+        }
+
+        if ($dateTo = $request->get('date_to')) {
+            $query->whereDate('created_at', '<=', $dateTo);
+        }
+
+        $transactions = $query->orderBy('created_at', 'desc')->paginate(50);
+        $categories = Transaction::select('category')->distinct()->whereNotNull('category')->pluck('category');
+
+        return view('admin.transactions.index', compact('transactions', 'categories'));
+    }
+
+    public function show(Transaction $transaction)
+    {
+        $transaction->load('user');
+
+        return view('admin.transactions.show', compact('transaction'));
+    }
+
+    public function approveWithdrawal(Transaction $transaction)
+    {
+        if ($transaction->category !== 'withdrawal' || $transaction->status !== 'pending') {
+            return back()->with('error', 'Transaksi bukan penarikan pending.');
+        }
+
+        if (!$transaction->user) {
+            return back()->with('error', 'User transaksi tidak ditemukan.');
+        }
+
+        if ((float) $transaction->user->balance < (float) $transaction->amount) {
+            $transaction->update(['status' => 'failed']);
+            return back()->with('error', 'Saldo user tidak mencukupi. Transaksi ditandai gagal.');
+        }
+
+        DB::transaction(function () use ($transaction) {
+            $transaction->user->decrement('balance', (float) $transaction->amount);
+            $transaction->update(['status' => 'completed']);
+        });
+
+        return back()->with('success', 'Penarikan berhasil disetujui.');
+    }
+
+    public function rejectWithdrawal(Transaction $transaction)
+    {
+        if ($transaction->category !== 'withdrawal' || $transaction->status !== 'pending') {
+            return back()->with('error', 'Transaksi bukan penarikan pending.');
+        }
+
+        $transaction->update(['status' => 'failed']);
+
+        return back()->with('success', 'Penarikan berhasil ditolak.');
+    }
+}

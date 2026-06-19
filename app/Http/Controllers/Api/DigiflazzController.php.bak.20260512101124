@@ -1,0 +1,1073 @@
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Http\Controllers\Controller;
+use App\Models\DigiflazzProduct;
+use App\Models\Transaction;
+use App\Services\DigiflazzService;
+use App\Services\LoketbayarService;
+use App\Services\PpobProductService;
+use App\Services\PushNotificationService;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
+
+class DigiflazzController extends Controller
+{
+    private function extractRecipientNameFromSn(?string $sn): ?string
+    {
+        if (!$sn) return null;
+
+        $sn = trim($sn);
+        if ($sn === '') return null;
+
+        // Common format: 0823xxxx/GOPAY FULL NAME
+        if (preg_match('/^[^\/]+\/[A-Z0-9_\-]+\s+(.+)$/i', $sn, $m)) {
+            $name = trim($m[1]);
+            return $name !== '' ? $name : null;
+        }
+
+        // Fallback after slash
+        if (str_contains($sn, '/')) {
+            $parts = explode('/', $sn, 2);
+            $tail = trim($parts[1] ?? '');
+            if ($tail !== '') return $tail;
+        }
+
+        return null;
+    }
+
+    /**
+     * Map Digiflazz brand names to API Games game codes
+     */
+    private const GAME_CODE_MAP = [
+        'FREE FIRE' => 'freefire',
+        'MOBILE LEGENDS' => 'mobilelegend',
+    ];
+
+    private function normalizeCode(?string $value): ?string
+    {
+        if ($value === null) return null;
+        $value = trim($value);
+        if ($value === '') return null;
+
+        $value = strtolower($value);
+        $value = str_replace(['&', '/', '+'], ' ', $value);
+        $value = preg_replace('/[^a-z0-9]+/', '_', $value);
+        return trim($value, '_') ?: null;
+    }
+
+    private function mapLegacyCategoryToCode(?string $category, ?string $brand = null, ?string $initialBrand = null): ?string
+    {
+        $categoryNorm = strtoupper(trim((string) $category));
+        $brandNorm = strtoupper(trim((string) $brand));
+        $initialNorm = strtoupper(trim((string) $initialBrand));
+
+        if ($categoryNorm === 'E-TOLL') { return 'etoll'; }
+        if ($categoryNorm === 'SALDO OJOL') { return 'ojol'; }
+
+        if ($categoryNorm === 'E-MONEY') {
+            if (str_contains($brandNorm, 'TOLL') || str_contains($brandNorm, 'TAPCASH') || str_contains($brandNorm, 'BRIZZI') || str_contains($initialNorm, 'TOLL') || str_contains($initialNorm, 'TAPCASH') || str_contains($initialNorm, 'BRIZZI')) {
+                return 'etoll';
+            }
+            if (str_contains($brandNorm, 'GRAB') || str_contains($brandNorm, 'GO PAY') || str_contains($brandNorm, 'GOPAY') || str_contains($initialNorm, 'GRAB') || str_contains($initialNorm, 'GO PAY') || str_contains($initialNorm, 'GOPAY')) {
+                return 'ojol';
+            }
+            return 'emoney';
+        }
+
+        return $this->normalizeCode($category);
+    }
+
+    private function applyCategoryFilter($query, ?string $categoryCode = null, ?string $legacyCategory = null)
+    {
+        $code = $this->normalizeCode($categoryCode);
+
+        if (!$code && $legacyCategory) {
+            $code = $this->mapLegacyCategoryToCode($legacyCategory);
+        }
+
+        switch ($code) {
+            case 'etoll':
+                return $query->where('category', 'E-Money')->where('local_category', 'E-Toll');
+            case 'ojol':
+                return $query->where('category', 'E-Money')->where('local_category', 'Saldo Ojol');
+            case 'emoney':
+                return $query->where('category', 'E-Money')->whereNotIn('local_category', ['E-Toll', 'Saldo Ojol']);
+            default:
+                if ($legacyCategory) {
+                    return $query->byCategory($legacyCategory);
+                }
+                return $query;
+        }
+    }
+
+    private function applyHiddenCatalogRules($query, ?string $categoryCode = null, ?string $legacyCategory = null)
+    {
+        $code = $this->normalizeCode($categoryCode);
+
+        if (!$code && $legacyCategory) {
+            $code = $this->mapLegacyCategoryToCode($legacyCategory);
+        }
+
+        if ($code === 'emoney') {
+            $query->whereRaw('LOWER(product_name) NOT LIKE ?', ['%cek nama pengguna%']);
+        }
+
+        return $query;
+    }
+
+    /**
+     * Check game username via API Games
+     */
+    public function checkGameUsername(Request $request): JsonResponse
+    {
+        $request->validate([
+            'game_code' => 'required|string|in:freefire,mobilelegend',
+            'user_id' => 'required|string',
+        ]);
+
+        $merchantId = env('APIGAMES_MERCHANT_ID');
+        $secretKey = env('APIGAMES_SECRET_KEY');
+
+        if (!$merchantId || !$secretKey) {
+            return response()->json(['message' => 'Konfigurasi API Games belum diatur'], 500);
+        }
+
+        $signature = md5($merchantId . $secretKey);
+
+        $url = "https://v1.apigames.id/merchant/{$merchantId}/cek-username/{$request->game_code}";
+
+        try {
+            $response = Http::timeout(15)->get($url, [
+                'user_id' => $request->user_id,
+                'signature' => $signature,
+            ]);
+
+            $data = $response->json();
+
+            if (!$data || ($data['data']['is_valid'] ?? false) === false) {
+                return response()->json([
+                    'status' => 'error',
+                    'message' => 'ID Game tidak ditemukan',
+                ], 404);
+            }
+
+            return response()->json([
+                'status' => 'success',
+                'data' => [
+                    'username' => $data['data']['username'] ?? '',
+                    'is_valid' => true,
+                ],
+            ]);
+        } catch (\Exception $e) {
+            Log::error('API Games check username failed', [
+                'game_code' => $request->game_code,
+                'user_id' => $request->user_id,
+                'error' => $e->getMessage(),
+            ]);
+
+            return response()->json([
+                'message' => 'Gagal memeriksa ID Game',
+            ], 500);
+        }
+    }
+
+    /**
+     * Get list of product categories
+     */
+    public function categories(Request $request): JsonResponse
+    {
+        $cmd  = $request->query('cmd', 'prepaid');
+        $ppob = app(PpobProductService::class);
+
+        $categories = $ppob->getCategories($cmd);
+
+        return response()->json([
+            'status' => 'success',
+            'data'   => $categories,
+        ]);
+    }
+
+    /**
+     * Get brands for a specific category
+     */
+    public function brands(Request $request): JsonResponse
+    {
+        $cmd               = $request->query('cmd', 'prepaid');
+        $category          = $request->query('category');
+        $categoryCode      = $request->query('category_code');
+        $productTypeFilter = $request->query('product_type');
+        $version           = (int) $request->query('version', 1);
+        $ppob              = app(PpobProductService::class);
+
+        $brandsData           = $ppob->getBrands($cmd, $categoryCode, $category, $productTypeFilter);
+        $brands               = $brandsData['merged'];
+        $categoryCodeResolved = $ppob->normalizeCode($categoryCode)
+            ?? $ppob->mapLegacyCategoryToCode($category);
+
+        if ($version >= 2) {
+            $data = $brands->map(fn ($name) => [
+                'brand_code'    => $ppob->normalizeCode($name),
+                'name'          => $name,
+                'category_code' => $categoryCodeResolved,
+                'is_active'     => true,
+            ])->values();
+
+            return response()->json([
+                'status'  => 'success',
+                'version' => 2,
+                'data'    => $data,
+            ]);
+        }
+
+        return response()->json([
+            'status' => 'success',
+            'data'   => $brands,
+        ]);
+    }
+
+    /**
+     * Get products with optional filters
+     */
+    public function products(Request $request): JsonResponse
+    {
+        $cmd               = $request->query('cmd', 'prepaid');
+        $category          = $request->query('category');
+        $categoryCode      = $request->query('category_code');
+        $brand             = $request->query('brand');
+        $brandCode         = $request->query('brand_code');
+        $search            = $request->query('search');
+        $productTypeFilter = $request->query('product_type');
+        $tokenListrik      = filter_var($request->query('token_listrik'), FILTER_VALIDATE_BOOLEAN);
+        $version           = (int) $request->query('version', 1);
+        $ppob              = app(PpobProductService::class);
+        $user              = $request->user();
+
+        $result = $ppob->getProducts($cmd, $categoryCode, $category, $brand, $brandCode, $search, $user, $productTypeFilter, $tokenListrik);
+
+        if ($version >= 2) {
+            $result = $result->map(function ($row) use ($ppob) {
+                $row['category_code'] = $ppob->mapLegacyCategoryToCode($row['category'] ?? null, $row['brand'] ?? null);
+                $row['brand_code']    = $ppob->normalizeCode($row['brand'] ?? null);
+                $row['product_code']  = $row['buyer_sku_code'] ?? null;
+                return $row;
+            });
+
+            return response()->json([
+                'status'  => 'success',
+                'version' => 2,
+                'data'    => $result,
+            ]);
+        }
+
+        return response()->json([
+            'status' => 'success',
+            'data'   => $result,
+        ]);
+    }
+
+    /**
+     * Sync products from Digiflazz API
+     */
+    public function sync(Request $request, DigiflazzService $service): JsonResponse
+    {
+        $cmd = $request->input('cmd');
+
+        if ($cmd) {
+            $result = $service->syncProducts($cmd);
+        } else {
+            $result = $service->syncAll();
+        }
+
+        return response()->json([
+            'status' => 'success',
+            'data' => $result,
+        ]);
+    }
+
+    /**
+     * Purchase a PPOB product
+     */
+    public function purchase(Request $request, DigiflazzService $service, PushNotificationService $pushNotificationService): JsonResponse
+    {
+        $request->validate([
+            'buyer_sku_code'  => 'required|string',
+            'customer_no'     => 'required|string',
+            'provider'        => 'nullable|in:digiflazz,loketbayar',
+            'pin'             => 'nullable|string',
+            'biometric_auth'  => 'nullable|boolean',
+        ]);
+
+        $user     = $request->user();
+        $provider = $request->input('provider');
+
+        // PIN validation
+        if ($user->pin_required && !$request->boolean('biometric_auth') && $user->pin !== $request->pin) {
+            return response()->json(['message' => 'PIN salah'], 422);
+        }
+
+        // Find product from the right table
+        $ppob    = app(PpobProductService::class);
+        $product = $ppob->findByCode($request->buyer_sku_code, $provider);
+        if (!$product) {
+            return response()->json(['message' => 'Produk tidak ditemukan'], 404);
+        }
+
+        // Detect provider from model class if not passed
+        if (!$provider) {
+            $provider = ($product instanceof \App\Models\DigiflazzProduct) ? 'digiflazz' : 'loketbayar';
+        }
+
+        // Price: tier-based untuk kedua provider.
+        if ($provider === 'digiflazz') {
+            $price = (float) ($product->{$user->getPriceField()} ?? $product->price);
+            if ($product->isPromoActive()) {
+                $price = (float) $product->promo_price;
+            }
+        } else {
+            $price = $product->priceForUser($user);
+        }
+
+        // Balance validation
+        if ((float) $user->balance < $price) {
+            return response()->json(['message' => 'Saldo tidak mencukupi'], 422);
+        }
+
+        $refId = 'PPOB-' . Str::upper(Str::random(12));
+
+        // Deduct balance and create pending transaction BEFORE calling provider
+        $transaction = DB::transaction(function () use ($user, $product, $price, $refId, $request, $provider) {
+            $user->decrement('balance', $price);
+
+            return Transaction::create([
+                'user_id'     => $user->id,
+                'name'        => $product->product_name,
+                'description' => 'Pembelian ' . $product->product_name . ' untuk ' . $request->customer_no,
+                'amount'      => $price,
+                'type'        => 'expense',
+                'category'    => $product->category ?? 'ppob',
+                'order_id'    => $refId,
+                'status'      => 'pending',
+                'customer_no' => $request->customer_no,
+            ]);
+        });
+
+        // ── PLN prabayar token: payment via Loket Bayar (inquiry_sku override)
+        $isTokenListrik = (bool) ($product->token_listrik ?? false);
+        $inquirySku      = null;
+        $inquiryProvider = null;
+        if ($isTokenListrik && $product->cmd === 'prepaid') {
+            $catRow = DB::table('ppob_categories')
+                ->whereNotNull('inquiry_sku')
+                ->where(function ($q) use ($product) {
+                    $q->where('name', $product->category)
+                      ->orWhere('category', $product->category);
+                })
+                ->first();
+            if ($catRow && !empty($catRow->inquiry_sku)) {
+                $inquirySku      = $catRow->inquiry_sku;
+                $inquiryProvider = $catRow->inquiry_provider ?: 'loketbayar';
+            }
+        }
+
+        if ($inquirySku && $inquiryProvider === 'loketbayar') {
+            // Ambil ref_id dari cache inquiry kalau ada (15 menit), kalau tidak generate baru.
+            $inqCacheKey = "inquiry:{$user->id}:{$request->buyer_sku_code}:{$request->customer_no}";
+            $payRefId    = Cache::get($inqCacheKey) ?: $refId;
+            $nominalPay  = (int) round($price);
+
+            $lbService = app(LoketbayarService::class);
+            $rawResult = $lbService->payBill($inquirySku, $payRefId, $nominalPay, $request->customer_no);
+            // Jika error dari service, ikuti format error standar
+            if (isset($rawResult['error'])) {
+                $result = $rawResult;
+            } else {
+                // Backend service sudah parse response dari /ppob/payment via parseResponse
+                // (yang dirancang untuk inquiry). Re-parse pakai parsePaymentResponse agar
+                // field token/kwh terpetakan.
+                $result = $lbService->parsePaymentResponse($rawResult['raw'] ?? $rawResult);
+            }
+            Cache::forget($inqCacheKey);
+        } else if ($provider === 'loketbayar') {
+            $lbService = app(LoketbayarService::class);
+            $result    = $lbService->placeOrder($request->buyer_sku_code, $request->customer_no, $refId);
+        } else {
+            $result = $service->placeOrder($request->buyer_sku_code, $request->customer_no, $refId);
+        }
+
+        Log::info('PPOB purchase result', [
+            'provider'   => $provider,
+            'ref_id'     => $refId,
+            'customer_no' => $request->customer_no,
+            'product'    => $request->buyer_sku_code,
+            'result'     => $result,
+        ]);
+
+        if (isset($result['error'])) {
+            DB::transaction(function () use ($user, $transaction, $price) {
+                $user->increment('balance', $price);
+                $transaction->update(['status' => 'failed']);
+            });
+
+            return response()->json(['message' => $result['error']], 422);
+        }
+
+        $txStatus = $result['status'] ?? 'Pending';
+        $isSuccess = in_array(strtolower($txStatus), ['sukses', 'success', 'berhasil']);
+
+        // Kumpulkan meta untuk struk (Token PLN: token, kwh, dll).
+        $txMeta = array_filter([
+            'token'         => $result['token']         ?? null,
+            'kwh'           => $result['kwh']           ?? null,
+            'customer_name' => $result['customer_name'] ?? null,
+            'subscriber_id' => $result['subscriber_id'] ?? null,
+            'meter_no'      => $result['meter_no']      ?? null,
+            'tariff_daya'   => $result['tariff_daya']   ?? null,
+            'product_code'  => $result['product_code']  ?? null,
+            'nominal'       => $result['nominal']       ?? null,
+            'admin'         => $result['admin']         ?? null,
+            'total'         => $result['total']         ?? null,
+            'ppj'           => $result['ppj']           ?? null,
+            'rp_token'      => $result['rp_token']      ?? null,
+            'serial_number' => $result['serial_number'] ?? $result['sn'] ?? null,
+            'info'          => $result['info']          ?? null,
+        ], fn ($v) => $v !== null && $v !== '');
+
+        $transaction->update([
+            'status'       => $isSuccess ? 'completed' : 'pending',
+            'provider_ref' => $result['serial_number'] ?? $result['sn'] ?? null,
+            'note'         => !empty($txMeta) ? json_encode($txMeta) : $transaction->note,
+        ]);
+
+        // Award coins on successful Digiflazz purchase
+        if ($isSuccess && $provider === 'digiflazz' && ($product->coins_reward ?? 0) > 0) {
+            $user->increment('coins', $product->coins_reward);
+        }
+
+        $notifTitle = $isSuccess ? 'Pembelian berhasil' : 'Pembelian sedang diproses';
+        $notifBody  = $isSuccess
+            ? 'Pembelian ' . $product->product_name . ' sebesar Rp ' . number_format($price, 0, ',', '.') . ' berhasil'
+            : 'Pembelian ' . $product->product_name . ' sedang diproses. Tunggu beberapa saat.';
+
+        $pushNotificationService->sendToUser(
+            $user->fresh(),
+            $notifTitle,
+            $notifBody,
+            'ppob',
+            $isSuccess ? '#43A047' : '#FF9800',
+            [
+                'type'           => 'ppob_purchase',
+                'amount'         => (string) $price,
+                'transaction_id' => (string) $transaction->id,
+            ]
+        );
+
+        return response()->json([
+            'message'     => $isSuccess ? 'Pembelian berhasil' : 'Pembelian sedang diproses',
+            'transaction' => $transaction->fresh(),
+            'balance'     => (float) $user->fresh()->balance,
+            'meta'        => [
+                'token'          => $result['token']         ?? null,
+                'kwh'            => $result['kwh']           ?? null,
+                'customer_name'  => $result['customer_name'] ?? null,
+                'subscriber_id'  => $result['subscriber_id'] ?? null,
+                'meter_no'       => $result['meter_no']      ?? null,
+                'tariff_daya'    => $result['tariff_daya']   ?? null,
+                'nominal'        => $result['nominal']       ?? null,
+                'admin'          => $result['admin']         ?? null,
+                'total'          => $result['total']         ?? null,
+                'serial_number'  => $result['serial_number'] ?? null,
+                'info'           => $result['info']          ?? null,
+                'message'        => $result['message']       ?? null,
+            ],
+        ]);
+    }
+
+    /**
+     * Inquiry PLN prepaid - validate customer before buying token
+     */
+    public function inquiryPln(Request $request, DigiflazzService $service): JsonResponse
+    {
+        $request->validate([
+            'customer_no' => 'required|string',
+        ]);
+
+        $result = $service->inquiryPln($request->customer_no);
+
+        if (isset($result['error'])) {
+            return response()->json(['message' => $result['error']], 422);
+        }
+
+        return response()->json([
+            'status' => 'success',
+            'data' => [
+                'customer_no' => $result['customer_no'] ?? $request->customer_no,
+                'meter_no' => $result['meter_no'] ?? null,
+                'subscriber_id' => $result['subscriber_id'] ?? null,
+                'name' => $result['name'] ?? '-',
+                'segment_power' => $result['segment_power'] ?? null,
+            ],
+        ]);
+    }
+
+    /**
+     * Inquiry for postpaid (pasca) product - check bill
+     */
+    public function inquiry(Request $request, DigiflazzService $service): JsonResponse
+    {
+        $request->validate([
+            'buyer_sku_code' => 'required|string',
+            'customer_no'    => 'required|string',
+            'provider'       => 'nullable|in:digiflazz,loketbayar',
+            'amount'         => 'nullable|numeric',
+            'category'       => 'nullable|string',
+        ]);
+
+        // Resolusi inquiry override: jika kategori punya inquiry_sku, pakai
+        // SKU & provider itu untuk panggil inquiry — terlepas dari produk
+        // (nominal) yang dipilih user.
+        $inquirySkuOverride      = null;
+        $inquiryProviderOverride = null;
+        $categoryName            = trim((string) $request->input('category'));
+        if ($categoryName !== '') {
+            $row = DB::table('ppob_categories')
+                ->where(function ($q) use ($categoryName) {
+                    $q->where('name', $categoryName)
+                      ->orWhere('category', $categoryName);
+                })
+                ->whereNotNull('inquiry_sku')
+                ->first();
+            if ($row && !empty($row->inquiry_sku)) {
+                $inquirySkuOverride      = $row->inquiry_sku;
+                $inquiryProviderOverride = $row->inquiry_provider ?: null;
+            }
+        }
+
+        $user     = $request->user();
+        $provider = $request->input('provider');
+
+        // Find product from the right table
+        $ppob    = app(PpobProductService::class);
+        $product = $ppob->findByCode($request->buyer_sku_code, $provider);
+
+        if (!$product) {
+            return response()->json(['message' => 'Produk tidak ditemukan'], 404);
+        }
+
+        if (!$provider) {
+            $provider = ($product instanceof \App\Models\DigiflazzProduct) ? 'digiflazz' : 'loketbayar';
+        }
+
+        // ── UNIVERSAL: category override pakai inquiry_sku & inquiry_provider
+        // dari konfigurasi ppob_categories. Berlaku untuk semua kategori
+        // yang mengisi kolom inquiry_sku — bukan hanya Token PLN.
+        if ($inquirySkuOverride) {
+            $refId = 'INQ-' . Str::upper(Str::random(12));
+
+            $effectiveSku      = $inquirySkuOverride;
+            $effectiveProvider = $inquiryProviderOverride ?: $provider;
+
+            if ($effectiveProvider === 'loketbayar') {
+                $lbService = app(LoketbayarService::class);
+                $result    = $lbService->inquiry($effectiveSku, $request->customer_no, $refId);
+            } elseif ($product->cmd === 'pasca') {
+                $result = $service->inquiry($effectiveSku, $request->customer_no, $refId);
+            } else {
+                // Default fallback untuk prepaid (PLN, dll) di Digiflazz
+                $result = $service->inquiryPln($request->customer_no);
+            }
+
+            if (isset($result['error'])) {
+                return response()->json(['message' => $result['error']], 422);
+            }
+
+            $cacheKey = "inquiry:{$user->id}:{$request->buyer_sku_code}:{$request->customer_no}";
+            Cache::put($cacheKey, $refId, now()->addMinutes(15));
+
+            // Untuk display ke user, pakai nominal/total dari produk yang
+            // user pilih (sesuai tier-pricing user).
+            if ($product instanceof \App\Models\LoketbayarProduct) {
+                $productPrice = $product->priceForUser($user);
+                $productAdmin = (float) ($product->admin ?? 0);
+            } else {
+                $priceField = $user->getPriceField();
+                $productPrice = (float) ($product->$priceField ?? $product->price);
+                if (method_exists($product, 'isPromoActive') && $product->isPromoActive()) {
+                    $productPrice = (float) $product->promo_price;
+                }
+                $productAdmin = (float) ($product->admin ?? 0);
+            }
+            $productTotal = $productPrice + $productAdmin;
+
+            // Untuk produk pasca (PLN Pasca, dll), harga sebenarnya berasal
+            // dari provider (tagihan riil). Jika DB product belum di-tier-price,
+            // pakai nominal/total dari provider supaya UI menampilkan amount yg benar.
+            if ($product->cmd === 'pasca') {
+                $providerNominal = isset($result['nominal']) ? (float) $result['nominal'] : 0.0;
+                $providerAdmin   = isset($result['admin'])   ? (float) $result['admin']   : 0.0;
+                $providerTotal   = isset($result['total'])   ? (float) $result['total']   : 0.0;
+
+                // Sum dari array tagihan jika field flat tidak tersedia.
+                if ($providerTotal <= 0 && isset($result['tagihan']) && is_array($result['tagihan'])) {
+                    foreach ($result['tagihan'] as $bill) {
+                        if (!is_array($bill)) {
+                            continue;
+                        }
+                        $providerNominal += (float) ($bill['nominal'] ?? 0);
+                        $providerAdmin   += (float) ($bill['admin']   ?? 0);
+                        $providerTotal   += (float) ($bill['subtotal']
+                            ?? (($bill['nominal'] ?? 0) + ($bill['admin'] ?? 0) + ($bill['denda'] ?? 0)));
+                    }
+                }
+
+                if ($providerTotal > 0 && $productTotal <= 0) {
+                    $productPrice = $providerNominal > 0 ? $providerNominal : ($providerTotal - $providerAdmin);
+                    $productAdmin = $providerAdmin;
+                    $productTotal = $providerTotal;
+                }
+            }
+
+            return response()->json([
+                'status' => 'success',
+                'data' => [
+                    'ref_id'         => $refId,
+                    'customer_no'    => $result['customer_no']   ?? $request->customer_no,
+                    'customer_name'  => $result['customer_name'] ?? $result['name'] ?? '-',
+                    'subscriber_id'  => $result['subscriber_id'] ?? null,
+                    'meter_no'       => $result['meter_no']      ?? null,
+                    'tariff_daya'    => $result['tariff_daya']   ?? $result['segment_power'] ?? null,
+                    'buyer_sku_code' => $request->buyer_sku_code,
+                    'product_name'   => $product->product_name,
+                    'product_code'   => $result['product_code']  ?? $request->buyer_sku_code,
+                    'inquiry_sku'    => $effectiveSku,
+                    'admin'          => $productAdmin,
+                    'nominal'        => $productPrice,
+                    'selling_price'  => $productTotal,
+                    'total'          => $productTotal,
+                    // Provider raw bill amounts (untuk PLN Pasca: tagihan riil per periode).
+                    'provider_admin' => isset($result['admin']) ? (float) $result['admin'] : null,
+                    'provider_total' => isset($result['total']) ? (float) $result['total'] : null,
+                    'provider_nominal' => isset($result['nominal']) ? (float) $result['nominal'] : null,
+                    'lembar_tagihan' => $result['lembar_tagihan'] ?? null,
+                    'lembar_total'   => $result['lembar_total']   ?? null,
+                    'tagihan'        => $result['tagihan']        ?? null,
+                    'desc'           => $result['desc']    ?? $product->desc ?? null,
+                    'message'        => $result['message'] ?? null,
+                ],
+            ]);
+        }
+
+        // Postpaid (pasca) flow
+        if ($product->cmd === 'pasca') {
+            $refId  = 'INQ-' . Str::upper(Str::random(12));
+            $amount = $request->input('amount') ? (float) $request->input('amount') : null;
+
+            if ($provider === 'loketbayar') {
+                $lbService = app(LoketbayarService::class);
+                $result    = $lbService->inquiry($request->buyer_sku_code, $request->customer_no, $refId);
+            } else {
+                $result = $service->inquiry($request->buyer_sku_code, $request->customer_no, $refId, $amount);
+            }
+
+            if (isset($result['error'])) {
+                return response()->json(['message' => $result['error']], 422);
+            }
+
+            // Cache the inquiry ref_id for 15 minutes so it can be used for payment
+            $cacheKey = "inquiry:{$user->id}:{$request->buyer_sku_code}:{$request->customer_no}";
+            Cache::put($cacheKey, $refId, now()->addMinutes(15));
+
+            return response()->json([
+                'status' => 'success',
+                'data' => [
+                    'ref_id' => $refId,
+                    'customer_no' => $result['customer_no'] ?? $request->customer_no,
+                    'customer_name' => $result['customer_name'] ?? '-',
+                    'subscriber_id' => $result['subscriber_id'] ?? null,
+                    'meter_no' => $result['meter_no'] ?? null,
+                    'tariff_daya' => $result['tariff_daya'] ?? null,
+                    'buyer_sku_code' => $request->buyer_sku_code,
+                    'product_name' => $product->product_name,
+                    'product_code' => $result['product_code'] ?? $request->buyer_sku_code,
+                    'admin' => (float) ($result['admin'] ?? $product->admin ?? 0),
+                    'nominal' => isset($result['nominal']) ? (float) $result['nominal'] : null,
+                    'total' => isset($result['total']) ? (float) $result['total'] : null,
+                    'selling_price' => (float) ($result['selling_price'] ?? $result['total'] ?? $result['price'] ?? 0),
+                    'lembar_tagihan' => $result['lembar_tagihan'] ?? null,
+                    'lembar_total' => $result['lembar_total'] ?? null,
+                    'tagihan' => $result['tagihan'] ?? null,
+                    'desc' => $result['desc'] ?? $product->desc ?? null,
+                    'message' => $result['message'] ?? null,
+                ],
+            ]);
+        }
+
+        // PLN prepaid token inquiry (cek nama pelanggan + tarif/daya)
+        $isTokenListrik = (bool) ($product->token_listrik ?? false);
+        if ($product->cmd === 'prepaid' && $isTokenListrik) {
+            $refId = 'INQ-' . Str::upper(Str::random(12));
+
+            $effectiveSku      = $inquirySkuOverride      ?? $request->buyer_sku_code;
+            $effectiveProvider = $inquiryProviderOverride ?? $provider;
+
+            if ($effectiveProvider === 'loketbayar') {
+                $lbService = app(LoketbayarService::class);
+                $result    = $lbService->inquiry($effectiveSku, $request->customer_no, $refId);
+            } else {
+                $result = $service->inquiryPln($request->customer_no);
+            }
+
+            if (isset($result['error'])) {
+                return response()->json(['message' => $result['error']], 422);
+            }
+
+            $cacheKey = "inquiry:{$user->id}:{$request->buyer_sku_code}:{$request->customer_no}";
+            Cache::put($cacheKey, $refId, now()->addMinutes(15));
+
+            return response()->json([
+                'status' => 'success',
+                'data' => [
+                    'ref_id'         => $refId,
+                    'customer_no'    => $result['customer_no']   ?? $request->customer_no,
+                    'customer_name'  => $result['customer_name'] ?? $result['name'] ?? '-',
+                    'subscriber_id'  => $result['subscriber_id'] ?? null,
+                    'meter_no'       => $result['meter_no']      ?? null,
+                    'tariff_daya'    => $result['tariff_daya']   ?? $result['segment_power'] ?? null,
+                    'buyer_sku_code' => $request->buyer_sku_code,
+                    'product_name'   => $product->product_name,
+                    'product_code'   => $result['product_code']  ?? $request->buyer_sku_code,
+                    'admin'          => (float) ($result['admin']         ?? $product->admin ?? 0),
+                    'nominal'        => (float) ($result['nominal']       ?? 0),
+                    'selling_price'  => (float) ($result['selling_price'] ?? $result['total'] ?? $result['price'] ?? 0),
+                    'total'          => (float) ($result['total']         ?? 0),
+                    'message'        => $result['message'] ?? null,
+                ],
+            ]);
+        }
+
+        // Prepaid e-money name-check flow (example: Cek Nama Pengguna Gopay)
+        $isEmoneyCategory = strtoupper((string) $product->category) === 'E-MONEY';
+        $isNameCheckProduct = str_contains(strtolower((string) $product->product_name), 'cek nama');
+
+        if (!($isEmoneyCategory && $isNameCheckProduct)) {
+            return response()->json([
+                'message' => 'Produk ini tidak mendukung inquiry penerima'
+            ], 422);
+        }
+
+        $cacheKey = "prepaid_namecheck:{$user->id}:{$request->buyer_sku_code}:{$request->customer_no}";
+        $pendingRefKey = "prepaid_namecheck_ref:{$user->id}:{$request->buyer_sku_code}:{$request->customer_no}";
+        $cached = Cache::get($cacheKey);
+        if (is_array($cached) && !empty($cached['customer_name'])) {
+            return response()->json([
+                'status' => 'success',
+                'data' => $cached,
+            ]);
+        }
+
+        $refId = Cache::get($pendingRefKey);
+        if (!$refId) {
+            $refId = 'INQPR-' . Str::upper(Str::random(10));
+        }
+
+        $result = $service->placeOrder($request->buyer_sku_code, $request->customer_no, $refId);
+
+        if (isset($result['error'])) {
+            return response()->json(['message' => $result['error']], 422);
+        }
+
+        // If still pending, re-query same ref once to get final SN/name.
+        $status = strtoupper((string) ($result['status'] ?? ''));
+        if ($status === 'PENDING' || (string) ($result['rc'] ?? '') === '03') {
+            usleep(1500000);
+            $result = $service->placeOrder($request->buyer_sku_code, $request->customer_no, $refId);
+            if (isset($result['error'])) {
+                return response()->json(['message' => $result['error']], 422);
+            }
+
+            $status = strtoupper((string) ($result['status'] ?? ''));
+            if ($status === 'PENDING' || (string) ($result['rc'] ?? '') === '03') {
+                Cache::put($pendingRefKey, $refId, now()->addMinutes(10));
+                return response()->json([
+                    'message' => (string) ($result['message'] ?? 'Transaksi Pending'),
+                ], 422);
+            }
+        }
+
+        Cache::forget($pendingRefKey);
+
+        $customerName = $this->extractRecipientNameFromSn($result['sn'] ?? null)
+            ?? trim((string) ($result['customer_name'] ?? ''));
+
+        if ($customerName === '' || $customerName === '-') {
+            return response()->json([
+                'message' => (string) ($result['message'] ?? 'Nama penerima belum tersedia, coba lagi'),
+            ], 422);
+        }
+
+        $responseData = [
+            'ref_id' => $refId,
+            'customer_no' => $result['customer_no'] ?? $request->customer_no,
+            'customer_name' => $customerName,
+            'buyer_sku_code' => $request->buyer_sku_code,
+            'product_name' => $product->product_name,
+            'admin' => 0.0,
+            'selling_price' => (float) ($result['price'] ?? 0),
+            'desc' => $result['sn'] ?? $product->desc ?? null,
+            'message' => $result['message'] ?? null,
+        ];
+
+        Cache::put($cacheKey, $responseData, now()->addMinutes(5));
+
+        return response()->json([
+            'status' => 'success',
+            'data' => $responseData,
+        ]);
+    }
+
+    /**
+     * Pay postpaid (pasca) bill after inquiry
+     */
+    public function purchasePostpaid(Request $request, DigiflazzService $service, PushNotificationService $pushNotificationService): JsonResponse
+    {
+        $request->validate([
+            'buyer_sku_code' => 'required|string',
+            'customer_no' => 'required|string',
+            'pin' => 'nullable|string',
+            'biometric_auth' => 'nullable|boolean',
+        ]);
+
+        $user = $request->user();
+
+        // PIN validation
+        if ($user->pin_required && !$request->boolean('biometric_auth') && $user->pin !== $request->pin) {
+            return response()->json(['message' => 'PIN salah'], 422);
+        }
+
+        // Find product
+        $product = DigiflazzProduct::where('buyer_sku_code', $request->buyer_sku_code)
+            ->where('cmd', 'pasca')
+            ->first();
+
+        if (!$product) {
+            return response()->json(['message' => 'Produk tidak ditemukan'], 404);
+        }
+
+        // Get cached ref_id from inquiry
+        $cacheKey = "inquiry:{$user->id}:{$request->buyer_sku_code}:{$request->customer_no}";
+        $refId = Cache::get($cacheKey);
+
+        if (!$refId) {
+            return response()->json(['message' => 'Silakan lakukan cek tagihan terlebih dahulu'], 422);
+        }
+
+        // Estimate price for balance check (admin fee from product)
+        $estimatedPrice = (float) ($request->input('amount', $product->admin ?? 0));
+
+        if ((float) $user->balance < $estimatedPrice && $estimatedPrice > 0) {
+            return response()->json(['message' => 'Saldo tidak mencukupi'], 422);
+        }
+
+        // Create pending transaction BEFORE calling Digiflazz
+        $transaction = DB::transaction(function () use ($user, $product, $estimatedPrice, $refId, $request) {
+            $user->decrement('balance', $estimatedPrice);
+
+            return Transaction::create([
+                'user_id' => $user->id,
+                'name' => $product->product_name,
+                'description' => 'Pembayaran ' . $product->product_name . ' untuk ' . $request->customer_no,
+                'amount' => $estimatedPrice,
+                'type' => 'expense',
+                'category' => $product->category ?? 'ppob',
+                'order_id' => $refId,
+                'status' => 'pending',
+                'customer_no' => $request->customer_no,
+            ]);
+        });
+
+        // Pay postpaid bill
+        $result = $service->payPostpaid($request->buyer_sku_code, $request->customer_no, $refId);
+
+        Log::info('Digiflazz postpaid result', [
+            'ref_id' => $refId,
+            'customer_no' => $request->customer_no,
+            'product' => $request->buyer_sku_code,
+            'result' => $result,
+        ]);
+
+        if (isset($result['error'])) {
+            // Digiflazz rejected — refund balance and mark transaction as failed
+            DB::transaction(function () use ($user, $transaction, $estimatedPrice) {
+                $user->increment('balance', $estimatedPrice);
+                $transaction->update(['status' => 'failed']);
+            });
+
+            return response()->json(['message' => $result['error']], 422);
+        }
+
+        // Use the actual selling price from Digiflazz response
+        $price = (float) ($result['selling_price'] ?? $result['price'] ?? $estimatedPrice);
+
+        // Adjust balance if actual price differs from estimated
+        if ($price !== $estimatedPrice) {
+            $diff = $price - $estimatedPrice;
+            if ($diff > 0) {
+                $user->decrement('balance', $diff);
+            } else {
+                $user->increment('balance', abs($diff));
+            }
+        }
+
+        // Update transaction with actual price and status
+        $digiflazzStatus = $result['status'] ?? 'Pending';
+        $transaction->update([
+            'amount' => $price,
+            'status' => $digiflazzStatus === 'Sukses' ? 'completed' : 'pending',
+            'provider_ref' => $result['serial_number'] ?? $result['sn'] ?? null,
+        ]);
+
+        // Award coins on successful postpaid purchase
+        if ($digiflazzStatus === 'Sukses' && $product->coins_reward > 0) {
+            $user->increment('coins', $product->coins_reward);
+        }
+
+        // Remove cached inquiry
+        Cache::forget($cacheKey);
+
+        // Send push notification
+        $pushNotificationService->sendToUser(
+            $user->fresh(),
+            'Pembayaran berhasil',
+            'Pembayaran ' . $product->product_name . ' sebesar Rp ' . number_format($price, 0, ',', '.') . ' berhasil',
+            'ppob',
+            '#7B1FA2',
+            [
+                'type' => 'ppob_postpaid',
+                'amount' => (string) $price,
+                'transaction_id' => (string) $transaction->id,
+            ]
+        );
+
+        return response()->json([
+            'message' => 'Pembayaran berhasil',
+            'transaction' => $transaction->fresh(),
+            'balance' => (float) $user->fresh()->balance,
+        ]);
+    }
+
+    /**
+     * Get promo products (active promos only) - gabungan Digiflazz & Loket Bayar.
+     */
+    public function promoProducts(Request $request): JsonResponse
+    {
+        $ppob = app(PpobProductService::class);
+        $user = $request->user();
+        $now  = now();
+
+        // ── Digiflazz ─────────────────────────────────────────────────
+        $dfProducts = DigiflazzProduct::active()
+            ->whereNotNull('promo_price')
+            ->where(function ($q) { $q->whereNull('promo_start')->orWhere('promo_start', '<=', now()); })
+            ->where(function ($q) { $q->whereNull('promo_end')->orWhere('promo_end', '>=', now()); })
+            ->orderBy('price', 'asc')
+            ->limit(20)
+            ->get();
+
+        $dfResult = $dfProducts->map(function ($p) use ($ppob, $user) {
+            $row = $ppob->normalizeDigiflazz($p, $user);
+            // Pastikan promo_end string (untuk countdown di Flutter).
+            if (empty($row['promo_end']) && !empty($p->promo_end)) {
+                $row['promo_end'] = (string) $p->promo_end;
+            }
+            return $row;
+        })->all();
+
+        // ── Loket Bayar ──────────────────────────────────────────────
+        $lbProducts = \App\Models\LoketbayarProduct::where('is_active', true)
+            ->whereNotNull('promo_price')
+            ->where(function ($q) use ($now) {
+                $q->whereNull('promo_start_date')
+                  ->orWhereDate('promo_start_date', '<=', $now->toDateString());
+            })
+            ->where(function ($q) use ($now) {
+                $q->whereNull('promo_end_date')
+                  ->orWhereDate('promo_end_date', '>=', $now->toDateString());
+            })
+            ->orderBy('price', 'asc')
+            ->limit(20)
+            ->get();
+
+        $lbResult = $lbProducts->map(function ($p) use ($ppob, $user) {
+            $row = $ppob->normalizeLoketbayar($p, $user);
+            // Loket Bayar tidak punya skema promo di normalize default,
+            // jadi enrich field promo agar konsisten dengan Digiflazz.
+            $promoPrice    = (float) $p->promo_price;
+            $originalPrice = (float) ($p->price_level_1 ?? $p->price ?? $promoPrice);
+            $row['is_promo']            = true;
+            $row['price']               = $promoPrice;
+            $row['original_price']      = $originalPrice > $promoPrice ? $originalPrice : null;
+            $row['promo_price']         = $promoPrice;
+            $row['promo_end']           = $p->promo_end_date ? (string) $p->promo_end_date : null;
+            $row['promo_end_formatted'] = $p->promo_end_date
+                ? $p->promo_end_date->format('Y-m-d')
+                : null;
+            return $row;
+        })->all();
+
+        // Gabungkan & urutkan berdasarkan harga promo.
+        $merged = collect(array_merge($dfResult, $lbResult))
+            ->sortBy(fn ($r) => (float) ($r['price'] ?? 0))
+            ->values()
+            ->take(20)
+            ->all();
+
+        return response()->json([
+            'status' => 'success',
+            'data'   => $merged,
+        ]);
+    }
+
+    /**
+     * Check and auto-complete pending PPOB transactions in dev/testing mode.
+     * In production, Digiflazz webhook handles this.
+     * In dev mode, webhooks can't reach localhost, so we auto-complete pending ones.
+     */
+    public function checkPending(Request $request): JsonResponse
+    {
+        $user = $request->user();
+
+        $pendingTransactions = Transaction::where('user_id', $user->id)
+            ->where('status', 'pending')
+            ->where('order_id', 'like', 'PPOB-%')
+            ->where('created_at', '>=', now()->subHours(24))
+            ->get();
+
+        $updated = 0;
+
+        foreach ($pendingTransactions as $transaction) {
+            // In testing mode, auto-complete pending transactions
+            // since Digiflazz webhook can't reach localhost
+            if (config('services.digiflazz.testing')) {
+                $transaction->update([
+                    'status' => 'completed',
+                    'provider_ref' => 'DEV-AUTO-' . time(),
+                ]);
+                $updated++;
+            }
+        }
+
+        return response()->json([
+            'status' => 'success',
+            'updated' => $updated,
+            'message' => $updated > 0
+                ? "{$updated} transaksi berhasil diupdate"
+                : 'Tidak ada transaksi pending',
+        ]);
+    }
+}

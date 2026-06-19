@@ -1,0 +1,373 @@
+<?php
+
+namespace App\Livewire\Admin\Products;
+
+use App\Livewire\Admin\DataTableComponent;
+use App\Models\DigiflazzProduct;
+use App\Models\PpobCategory;
+use App\Services\DigiflazzService;
+use Livewire\Attributes\Layout;
+use Livewire\Attributes\Title;
+use Livewire\Attributes\Url;
+
+#[Layout('admin.layouts.app', ['pageTitle' => 'Produk Digiflazz'])]
+#[Title('Digiflazz Products - Modipay Admin')]
+class DigiflazzProducts extends DataTableComponent
+{
+    #[Url]
+    public string $filterCategory = '';
+
+    #[Url]
+    public string $filterBrand = '';
+
+    #[Url]
+    public string $filterCmd = '';
+
+    public array  $categories        = [];
+    public array  $bulkCategories   = [];
+    public array  $brands            = [];
+    public array  $selected          = [];
+    public array  $pageIds           = [];
+    public string $bulkTargetCategory = '';
+
+    // Bulk pricing
+    public bool   $showBulkPricingModal = false;
+    public string $bulkPricingMode      = 'percentage';
+    public string $bulkPricingAction    = 'add';
+    public string $bulkPricingValue     = '';
+    public bool   $applyBronze          = true;
+    public bool   $applyGold            = true;
+    public bool   $applyPlatinum        = true;
+
+    // Bulk promo
+    public bool   $showPromoModal  = false;
+    public string $bulkPromoType   = 'fixed';
+    public string $bulkPromoValue  = '';
+    public string $bulkPromoStart  = '';
+    public string $bulkPromoEnd    = '';
+
+    // Sync modal
+    public bool   $showSyncModal = false;
+    public string $syncCmd       = 'prepaid';
+    public string $syncCategory  = '';
+    public string $syncBrand     = '';
+    public string $syncResult    = '';
+    public bool   $syncRunning   = false;
+
+    public function mount(): void
+    {
+        $this->loadFilters();
+    }
+
+    private function loadFilters(): void
+    {
+        $this->categories = DigiflazzProduct::selectRaw('COALESCE(local_category, category) as ui_category')
+            ->distinct()
+            ->orderByRaw('COALESCE(local_category, category)')
+            ->pluck('ui_category')
+            ->filter()
+            ->values()
+            ->toArray();
+
+        $this->brands = DigiflazzProduct::select('brand')
+            ->distinct()
+            ->orderBy('brand')
+            ->pluck('brand')
+            ->toArray();
+
+        $this->bulkCategories = PpobCategory::whereNotNull('category')
+            ->where('category', '!=', '')
+            ->orderBy('sort_order')
+            ->get()
+            ->unique('category')
+            ->map(fn($c) => ['value' => $c->category, 'label' => $c->name])
+            ->values()
+            ->toArray();
+    }
+
+    public function updatedSearch(): void         { $this->resetPage(); $this->clearSelected(); }
+    public function updatedPerPage(): void        { $this->resetPage(); $this->clearSelected(); }
+    public function updatedFilterCategory(): void { $this->resetPage(); $this->clearSelected(); }
+    public function updatedFilterBrand(): void    { $this->resetPage(); $this->clearSelected(); }
+    public function updatedFilterCmd(): void      { $this->resetPage(); $this->clearSelected(); }
+
+    public function toggleStatus(int $id): void
+    {
+        $product = DigiflazzProduct::findOrFail($id);
+        $product->update(['buyer_product_status' => !$product->buyer_product_status]);
+    }
+
+    public function toggleSelectAll(): void
+    {
+        $pageIdsStr  = array_map('strval', $this->pageIds);
+        $allSelected = !empty($pageIdsStr) && empty(array_diff($pageIdsStr, $this->selected));
+        if ($allSelected) {
+            $this->selected = array_values(array_diff($this->selected, $pageIdsStr));
+        } else {
+            $this->selected = array_values(array_unique(array_merge($this->selected, $pageIdsStr)));
+        }
+    }
+
+    public function shiftSelect(array $ids): void
+    {
+        $this->selected = array_values(
+            array_unique(array_merge($this->selected, array_map('strval', $ids)))
+        );
+    }
+
+    public function clearSelected(): void
+    {
+        $this->selected           = [];
+        $this->bulkTargetCategory = '';
+    }
+
+    // ── Bulk Move Category ────────────────────────────────────────────────────
+
+    public function bulkMoveCategory(): void
+    {
+        if (empty($this->selected) || empty($this->bulkTargetCategory)) return;
+
+        $count    = count($this->selected);
+        $category = $this->bulkTargetCategory;
+        DigiflazzProduct::whereIn('id', $this->selected)->update(['local_category' => $category]);
+        $this->loadFilters();
+        $this->selected           = [];
+        $this->bulkTargetCategory = '';
+        $this->dispatch('toast', message: "{$count} produk berhasil dipindahkan ke kategori '{$category}'.");
+    }
+
+    // ── Bulk Pricing ─────────────────────────────────────────────────────────
+
+    public function openBulkPricingModal(): void
+    {
+        if (empty($this->selected)) return;
+        $this->bulkPricingMode      = 'percentage';
+        $this->bulkPricingAction    = 'add';
+        $this->bulkPricingValue     = '';
+        $this->applyBronze          = true;
+        $this->applyGold            = true;
+        $this->applyPlatinum        = true;
+        $this->showBulkPricingModal = true;
+    }
+
+    public function closeBulkPricingModal(): void
+    {
+        $this->showBulkPricingModal = false;
+    }
+
+    public function saveBulkPricing(): void
+    {
+        if (empty($this->selected) || $this->bulkPricingValue === '') return;
+
+        $value = (float) str_replace(['.', ','], ['', '.'], $this->bulkPricingValue);
+
+        foreach ($this->selected as $id) {
+            $product = DigiflazzProduct::find($id);
+            if (!$product) continue;
+
+            $base    = (float) ($product->price > 0 ? $product->price : ($product->admin ?? 0));
+            $updates = [];
+
+            if ($this->applyBronze) {
+                $updates['price_bronze'] = $this->calcPrice((float) ($product->price_bronze ?? $base), $value);
+            }
+            if ($this->applyGold) {
+                $updates['price_gold'] = $this->calcPrice((float) ($product->price_gold ?? $base), $value);
+            }
+            if ($this->applyPlatinum) {
+                $updates['price_platinum'] = $this->calcPrice((float) ($product->price_platinum ?? $base), $value);
+            }
+
+            if (!empty($updates)) {
+                $product->update($updates);
+            }
+        }
+
+        $count = count($this->selected);
+        $this->showBulkPricingModal = false;
+        $this->dispatch('toast', message: "{$count} produk berhasil diperbarui harganya.");
+    }
+
+    private function calcPrice(float $original, float $value): float
+    {
+        $new = match ($this->bulkPricingMode) {
+            'percentage' => match ($this->bulkPricingAction) {
+                'add'      => $original * (1 + $value / 100),
+                'subtract' => $original * (1 - $value / 100),
+                'replace'  => $original * ($value / 100),
+                default    => $original,
+            },
+            'fixed' => match ($this->bulkPricingAction) {
+                'add'      => $original + $value,
+                'subtract' => $original - $value,
+                'replace'  => $value,
+                default    => $original,
+            },
+            default => $original,
+        };
+
+        return max(0, $new);
+    }
+
+    // ── Bulk Promo ────────────────────────────────────────────────────────────
+
+    public function openPromoModal(): void
+    {
+        if (empty($this->selected)) return;
+        $this->bulkPromoType  = 'fixed';
+        $this->bulkPromoValue = '';
+        $this->bulkPromoStart = '';
+        $this->bulkPromoEnd   = '';
+        $this->showPromoModal = true;
+    }
+
+    public function closePromoModal(): void
+    {
+        $this->showPromoModal = false;
+    }
+
+    public function savePromo(): void
+    {
+        if (empty($this->selected) || $this->bulkPromoValue === '') return;
+
+        $value = (float) str_replace(['.', ','], ['', '.'], $this->bulkPromoValue);
+
+        foreach ($this->selected as $id) {
+            $product = DigiflazzProduct::find($id);
+            if (!$product) continue;
+
+            $basePrice  = (float) ($product->price > 0 ? $product->price : ($product->admin ?? 0));
+            $promoPrice = $this->bulkPromoType === 'percentage'
+                ? max(0, $basePrice * (1 - $value / 100))
+                : max(0, $value);
+
+            $product->update([
+                'promo_price' => $promoPrice,
+                'promo_start' => $this->bulkPromoStart ?: null,
+                'promo_end'   => $this->bulkPromoEnd ?: null,
+            ]);
+        }
+
+        $count = count($this->selected);
+        $this->showPromoModal = false;
+        $this->dispatch('toast', message: "{$count} produk berhasil diset promo.");
+    }
+
+    // ── Bulk Status ───────────────────────────────────────────────────────────
+
+    public function bulkSetStatus(bool $status): void
+    {
+        if (empty($this->selected)) return;
+        $count = count($this->selected);
+        DigiflazzProduct::whereIn('id', $this->selected)->update(['buyer_product_status' => $status]);
+        $label = $status ? 'aktif' : 'nonaktif';
+        $this->dispatch('toast', message: "{$count} produk berhasil diubah menjadi {$label}.");
+    }
+
+    // ── Bulk Delete ───────────────────────────────────────────────────────────
+
+    public function bulkDeleteSelected(): void
+    {
+        if (empty($this->selected)) return;
+        $count = count($this->selected);
+        DigiflazzProduct::whereIn('id', $this->selected)->delete();
+        $this->selected = [];
+        $this->loadFilters();
+        $this->dispatch('toast', message: "{$count} produk berhasil dihapus.");
+    }
+
+    // ── Sync ─────────────────────────────────────────────────────────────────
+
+    public function openSyncModal(): void
+    {
+        $this->syncCmd      = 'prepaid';
+        $this->syncCategory = '';
+        $this->syncBrand    = '';
+        $this->syncResult   = '';
+        $this->syncRunning  = false;
+        $this->showSyncModal = true;
+    }
+
+    public function runSync(): void
+    {
+        $this->syncRunning = true;
+        $this->syncResult  = '';
+
+        $service  = app(DigiflazzService::class);
+        $cmd      = $this->syncCmd;
+        $category = filled($this->syncCategory) ? trim($this->syncCategory) : null;
+        $brand    = filled($this->syncBrand) ? trim($this->syncBrand) : null;
+
+        if ($cmd === 'all') {
+            $result  = $service->syncAll();
+            $prepaid = $result['prepaid'];
+            $pasca   = $result['pasca'];
+            $this->syncResult = "Prepaid: {$prepaid['synced']} produk. Pasca: {$pasca['synced']} produk.";
+        } else {
+            $result = $service->syncProducts($cmd, $category, $brand);
+            if (!empty($result['errors'])) {
+                $this->syncResult = 'Error: ' . $result['errors'];
+            } else {
+                $this->syncResult = "Berhasil: {$result['synced']} produk disinkronkan.";
+            }
+        }
+
+        $this->syncRunning = false;
+        $this->loadFilters();
+        $this->dispatch('toast', message: $this->syncResult);
+    }
+
+    // ── Render ────────────────────────────────────────────────────────────────
+
+    public function render()
+    {
+        $query = DigiflazzProduct::query();
+
+        if ($this->search !== '') {
+            $s = $this->search;
+            $query->where(function ($q) use ($s) {
+                $q->where('product_name', 'like', "%{$s}%")
+                  ->orWhere('buyer_sku_code', 'like', "%{$s}%")
+                  ->orWhere('brand', 'like', "%{$s}%");
+            });
+        }
+
+        if ($this->filterCategory !== '') {
+            $cat = $this->filterCategory;
+            $query->where(function ($q) use ($cat) {
+                $q->where('local_category', $cat)
+                  ->orWhere(function ($q2) use ($cat) {
+                      $q2->whereNull('local_category')->where('category', $cat);
+                  });
+            });
+        }
+
+        if ($this->filterBrand !== '') {
+            $query->where('brand', $this->filterBrand);
+        }
+
+        if ($this->filterCmd !== '') {
+            $query->where('cmd', $this->filterCmd);
+        }
+
+        $products = $query
+            ->orderByRaw('COALESCE(local_category, category)')
+            ->orderBy('brand')
+            ->orderBy('product_name')
+            ->paginate($this->perPage);
+
+        $this->pageIds = $products->pluck('id')->toArray();
+        $pageIdsStr    = array_map('strval', $this->pageIds);
+        $selectAll     = !empty($this->pageIds) && empty(array_diff($pageIdsStr, $this->selected));
+
+        $totalProducts  = DigiflazzProduct::count();
+        $activeProducts = DigiflazzProduct::where('buyer_product_status', true)->count();
+
+        return view('livewire.admin.products.digiflazz-products', [
+            'products'       => $products,
+            'totalProducts'  => $totalProducts,
+            'activeProducts' => $activeProducts,
+            'selectAll'      => $selectAll,
+        ]);
+    }
+}

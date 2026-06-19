@@ -1,0 +1,371 @@
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Http\Controllers\Controller;
+use App\Services\SipayService;
+use App\Models\Topup;
+use App\Models\Transaction;
+use App\Services\DuitkuService;
+use App\Services\PushNotificationService;
+use Carbon\Carbon;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
+
+class TopupController extends Controller
+{
+    // Map Duitku payment method codes to categories
+    private const CATEGORY_MAP = [
+        // Virtual Account
+        "BC" => "bank", "M2" => "bank", "VA" => "bank", "I1" => "bank",
+        "B1" => "bank", "BT" => "bank", "A1" => "bank", "AG" => "bank",
+        "NC" => "bank", "BR" => "bank", "S1" => "bank", "DM" => "bank",
+        "BV" => "bank",
+        // E-Wallet
+        "OV" => "ewallet", "SA" => "ewallet", "LF" => "ewallet",
+        "LA" => "ewallet", "DA" => "ewallet",
+        // QRIS
+        "SP" => "qris", "NQ" => "qris", "GQ" => "qris", "SQ" => "qris",
+        // Retail
+        "FT" => "retail", "IR" => "retail",
+        // Credit Card
+        "VC" => "credit_card",
+    ];
+
+    // Determine topup type for the DB
+    private const TYPE_MAP = [
+        "bank" => "va", "ewallet" => "ewallet", "qris" => "qris",
+        "retail" => "retail", "credit_card" => "cc",
+    ];
+
+    public function __construct(private DuitkuService $duitkuService)
+    {
+    }
+
+    /**
+     * GET /topups/payment-methods?amount=50000
+     * Returns available payment channels grouped by category.
+     */
+    public function paymentMethods(Request $request)
+    {
+        $request->validate(["amount" => "required|integer|min:10000"]);
+
+        try {
+            $methods = $this->duitkuService->getPaymentMethods((int) $request->amount);
+        } catch (\Exception $e) {
+            Log::error("Failed to get Duitku payment methods", ["error" => $e->getMessage()]);
+            return response()->json(["message" => "Gagal memuat metode pembayaran"], 500);
+        }
+
+        // Group by category
+        $grouped = [];
+        foreach ($methods as $m) {
+            $code = $m["paymentMethod"] ?? "";
+            $cat  = self::CATEGORY_MAP[$code] ?? "other";
+            $name = $m["paymentName"] ?? $code;
+            $image = $m["paymentImage"] ?? null;
+
+            // Hide Nusapay
+            if (stripos($name, "nusapay") !== false) {
+                continue;
+            }
+
+            // Rename ShopeePay to SiPay + use SiPay logo
+            if (stripos($name, "shopee") !== false) {
+                $name = "SiPay QRIS";
+                $image = "https://sipayqris.com/assets/img/qrislogoauth2.png";
+            }
+
+            $grouped[$cat][] = [
+                "code"  => $code,
+                "name"  => $name,
+                "image" => $image,
+                "fee"   => $m["totalFee"] ?? "0",
+            ];
+        }
+
+        // Define display order and labels
+        $categoryLabels = [
+            "bank"        => "Virtual Account",
+            "ewallet"     => "E-Wallet",
+            "qris"        => "QRIS",
+            "retail"      => "Retail",
+            "credit_card" => "Kartu Kredit",
+            "other"       => "Lainnya",
+        ];
+
+        $result = [];
+        foreach ($categoryLabels as $key => $label) {
+            if (!empty($grouped[$key])) {
+                $result[] = [
+                    "category" => $key,
+                    "label"    => $label,
+                    "channels" => $grouped[$key],
+                ];
+            }
+        }
+
+        return response()->json(["data" => $result]);
+    }
+
+    /**
+     * POST /topups
+     * Create a topup with chosen payment method.
+     */
+    public function store(Request $request)
+    {
+        $request->validate([
+            "amount"         => "required|integer|min:10000",
+            "payment_method" => "required|string|max:5",
+        ]);
+
+        $user          = $request->user();
+        $orderId       = "TOPUP-" . Str::upper(Str::random(12));
+        $paymentMethod = strtoupper(trim($request->payment_method));
+        $category      = self::CATEGORY_MAP[$paymentMethod] ?? "other";
+        $topupType     = self::TYPE_MAP[$category] ?? "other";
+
+        try {
+            $payment = $this->duitkuService->createPayment(
+                (int) $request->amount,
+                $orderId,
+                $paymentMethod,
+                $user->name,
+                $user->email ?? "",
+            );
+        } catch (\Exception $e) {
+            Log::error("Duitku createPayment failed", [
+                "user_id" => $user->id,
+                "error"   => $e->getMessage(),
+            ]);
+            return response()->json(["message" => "Gagal membuat pembayaran: " . $e->getMessage()], 500);
+        }
+
+        $topup = Topup::create([
+            "user_id"        => $user->id,
+            "amount"         => $request->amount,
+            "type"           => $topupType,
+            "payment_method" => $paymentMethod,
+            "status"         => "pending",
+            "onixpayz_id"    => $payment["reference"] ?? null,
+            "reference_id"   => $orderId,
+            "qris_string"    => $payment["qris_string"] ?? null,
+            "va_number"      => $payment["va_number"] ?? null,
+            "payment_url"    => $payment["payment_url"] ?? null,
+            "expires_at"     => now()->addMinutes(60)->format("Y-m-d H:i:s"),
+        ]);
+
+        return response()->json([
+            "message"        => "Payment created",
+            "topup"          => $topup,
+            "payment_method" => $paymentMethod,
+            "category"       => $category,
+            "qris_string"    => $payment["qris_string"] ?? null,
+            "va_number"      => $payment["va_number"] ?? null,
+            "payment_url"    => $payment["payment_url"] ?? null,
+            "expires_at"     => now()->addMinutes(60)->toIso8601String(),
+        ]);
+    }
+
+
+    /**
+     * Create topup via SiPay QRIS
+     */
+    public function storeSipay(Request $request): \Illuminate\Http\JsonResponse
+    {
+        $request->validate([
+            "amount" => "required|integer|min:1000",
+        ]);
+
+        $user = $request->user();
+        $amount = (int) $request->amount;
+        $partnerRef = "TOPUP-" . $user->id . "-" . time() . "-" . rand(1000, 9999);
+
+        $sipay = app(SipayService::class);
+        $result = $sipay->generateQris($amount, $partnerRef);
+
+        if (isset($result["error"])) {
+            return response()->json(["message" => $result["error"]], 422);
+        }
+
+        // Save topup record
+        $topup = \App\Models\Topup::create([
+            "user_id" => $user->id,
+            "amount" => $amount,
+            "payment_method" => "QRIS_SIPAY",
+            "reference_id" => $partnerRef,
+            "status" => "pending",
+        ]);
+
+        return response()->json([
+            "status" => "success",
+            "data" => [
+                "topup_id" => $topup->id,
+                "reference_id" => $partnerRef,
+                "amount" => $amount,
+                "qr_content" => $result["qr_content"],
+                "expired" => $result["expired"],
+                "fee" => $result["fee"],
+            ],
+        ]);
+    }
+
+    /**
+     * Check SiPay QRIS payment status
+     */
+    public function checkSipayStatus(Request $request, $id): \Illuminate\Http\JsonResponse
+    {
+        $topup = \App\Models\Topup::where("id", $id)
+            ->where("user_id", $request->user()->id)
+            ->firstOrFail();
+
+        if ($topup->status === "completed") {
+            return response()->json([
+                "status" => "success",
+                "trx_status" => "PAID",
+                "amount" => $topup->amount,
+            ]);
+        }
+
+        if ($topup->status === "expired") {
+            return response()->json([
+                "status" => "success",
+                "trx_status" => "EXPIRED",
+            ]);
+        }
+
+        // Poll SiPay
+        $sipay = app(SipayService::class);
+        $result = $sipay->checkStatus($topup->reference_id);
+
+        if (isset($result["error"])) {
+            return response()->json([
+                "status" => "success",
+                "trx_status" => "PENDING",
+            ]);
+        }
+
+        $trxStatus = strtoupper($result["trx_status"] ?? "PENDING");
+
+        // Auto-update if paid
+        if ($trxStatus === "PAID" && $topup->status !== "completed") {
+            \Illuminate\Support\Facades\DB::transaction(function () use ($topup, $result) {
+                $topup->update(["status" => "completed", "paid_at" => $result["paid_at"] ?? now()]);
+                $user = $topup->user;
+                $user->increment("balance", $topup->amount);
+                \App\Models\Transaction::create([
+                    "user_id" => $user->id,
+                    "name" => "Top Up via QRIS",
+                    "description" => "Top Up saldo via QRIS SiPay",
+                    "amount" => $topup->amount,
+                    "type" => "income",
+                    "category" => "topup",
+                    "order_id" => $topup->reference_id,
+                    "status" => "completed",
+                ]);
+            });
+        } elseif ($trxStatus === "EXPIRED" && $topup->status !== "expired") {
+            $topup->update(["status" => "expired"]);
+        }
+
+        return response()->json([
+            "status" => "success",
+            "trx_status" => $trxStatus,
+            "amount" => $topup->amount,
+            "paid_at" => $result["paid_at"] ?? null,
+        ]);
+    }
+
+    public function show(Request $request, $id)
+    {
+        $topup = Topup::where("user_id", $request->user()->id)->findOrFail($id);
+        return response()->json(["topup" => $topup]);
+    }
+
+    public function index(Request $request)
+    {
+        return response()->json(
+            $request->user()->topups
+                ?? Topup::where("user_id", $request->user()->id)->latest()->paginate(25)
+        );
+    }
+
+    /**
+     * Check and complete any pending topups.
+     */
+    public function checkPending(Request $request, PushNotificationService $pushNotificationService)
+    {
+        $user = $request->user();
+        $pendingTopups = Topup::where("user_id", $user->id)
+            ->where("status", "pending")
+            ->get();
+
+        $completed = 0;
+        $expired = 0;
+
+        foreach ($pendingTopups as $topup) {
+            if ($topup->expires_at && Carbon::parse($topup->expires_at)->isPast()) {
+                $topup->update(["status" => "expired"]);
+                $expired++;
+                continue;
+            }
+
+            if ($topup->reference_id) {
+                try {
+                    $result = $this->duitkuService->checkTransactionStatus($topup->reference_id);
+                    $status = $result["status"] ?? null;
+
+                    if ($status === "completed") {
+                        $this->completeTopup($topup, $pushNotificationService);
+                        $completed++;
+                    } elseif (in_array($status, ["cancelled", "failed"])) {
+                        $topup->update(["status" => "failed"]);
+                    }
+                } catch (\Exception $e) {
+                    Log::warning("Failed to check topup status via Duitku API", [
+                        "topup_id" => $topup->id,
+                        "error"    => $e->getMessage(),
+                    ]);
+                }
+            }
+        }
+
+        return response()->json([
+            "message"   => "Checked {$pendingTopups->count()} pending topups. {$completed} completed, {$expired} expired.",
+            "completed" => $completed,
+            "expired"   => $expired,
+        ]);
+    }
+
+    private function completeTopup(Topup $topup, PushNotificationService $pushNotificationService): void
+    {
+        DB::transaction(function () use ($topup) {
+            $topup->update(["status" => "completed"]);
+            $user = $topup->user;
+            $user->increment("balance", $topup->amount);
+            $user->increment("total_topup", $topup->amount);
+            $user->fresh()->recalculateLevel();
+
+            Transaction::create([
+                "user_id"  => $user->id,
+                "name"     => "Top Up via " . strtoupper($topup->type),
+                "amount"   => $topup->amount,
+                "type"     => "income",
+                "category" => "topup",
+                "order_id" => $topup->reference_id,
+            ]);
+        });
+
+        $user = $topup->user->fresh();
+        $pushNotificationService->sendToUser(
+            $user,
+            "Top up berhasil",
+            "Saldo Anda bertambah Rp " . number_format((float) $topup->amount, 0, ",", "."),
+            "topup",
+            "#1E88E5",
+            ["type" => "topup", "amount" => (string) $topup->amount]
+        );
+    }
+}

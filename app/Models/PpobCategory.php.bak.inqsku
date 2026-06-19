@@ -1,0 +1,43 @@
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+
+class PpobCategory extends Model
+{
+    protected $fillable = [
+        'name', 'icon', 'icon_url', 'color', 'type', 'category', 'product_type_filter', 'brand',
+        'cmd', 'inquiry_type', 'initial_brand', 'is_postpaid',
+        'sort_order', 'is_active',
+    ];
+
+    protected function casts(): array
+    {
+        return [
+            'is_postpaid' => 'boolean',
+            'is_active'   => 'boolean',
+            'sort_order'  => 'integer',
+        ];
+    }
+
+    public function scopeActive($query)
+    {
+        return $query->where('is_active', true);
+    }
+
+    public function scopePembelian($query)
+    {
+        return $query->where('type', 'pembelian');
+    }
+
+    public function scopePembayaran($query)
+    {
+        return $query->where('type', 'pembayaran');
+    }
+
+    public function scopeOrdered($query)
+    {
+        return $query->orderBy('sort_order');
+    }
+}

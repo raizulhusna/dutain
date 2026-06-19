@@ -1,0 +1,379 @@
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Http\Controllers\Controller;
+use App\Models\BankTransfer;
+use App\Models\Transaction;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
+use App\Services\LoketbayarService;
+
+class BankTransferController extends Controller
+{
+    private const ADMIN_FEE = 2500;
+    private const SERVICE_FEE = 800;
+    private const TOTAL_FEE = 3300;
+    private const MIN_AMOUNT = 10000;
+    private const MAX_AMOUNT = 1000000;
+    private const DAILY_MAX_COUNT = 10;
+    private const DAILY_MAX_TOTAL = 10000000;
+
+
+    /**
+     * Check if user can do bank transfer
+     */
+    public function checkStatus(Request $request): JsonResponse
+    {
+        $user = $request->user();
+
+        if (!$user->transfer_verified) {
+            return response()->json([
+                "status" => "disabled",
+                "message" => "Fitur ini belum aktif di akun anda, silahkan hubungi admin",
+            ]);
+        }
+
+        $today = now()->startOfDay();
+        $todayTransfers = BankTransfer::where("user_id", $user->id)
+            ->where("status", "completed")
+            ->where("created_at", ">=", $today)
+            ->get();
+
+        $dailyCount = $todayTransfers->count();
+        $dailyTotal = $todayTransfers->sum("total");
+
+        return response()->json([
+            "status" => "active",
+            "data" => [
+                "daily_count" => $dailyCount,
+                "daily_max_count" => self::DAILY_MAX_COUNT,
+                "daily_total" => (float) $dailyTotal,
+                "daily_max_total" => self::DAILY_MAX_TOTAL,
+                "max_per_transfer" => self::MAX_AMOUNT,
+                "min_per_transfer" => self::MIN_AMOUNT,
+                "remaining_count" => self::DAILY_MAX_COUNT - $dailyCount,
+                "remaining_total" => self::DAILY_MAX_TOTAL - $dailyTotal,
+            ],
+        ]);
+    }
+
+    /**
+     * List of supported banks
+     */
+    public function banks(): JsonResponse
+    {
+        $banks = [
+            ['code' => 'bca', 'name' => 'Bank BCA'],
+            ['code' => 'bni', 'name' => 'Bank BNI'],
+            ['code' => 'bri', 'name' => 'Bank BRI'],
+            ['code' => 'mandiri', 'name' => 'Bank Mandiri'],
+            ['code' => 'bsi', 'name' => 'Bank Syariah Indonesia'],
+            ['code' => 'cimb', 'name' => 'Bank CIMB Niaga'],
+            ['code' => 'danamon', 'name' => 'Bank Danamon'],
+            ['code' => 'permata', 'name' => 'Bank Permata'],
+            ['code' => 'btn', 'name' => 'Bank BTN'],
+            ['code' => 'ocbc', 'name' => 'Bank OCBC NISP'],
+            ['code' => 'mega', 'name' => 'Bank Mega'],
+            ['code' => 'panin', 'name' => 'Bank Panin'],
+            ['code' => 'maybank', 'name' => 'Maybank Indonesia'],
+            ['code' => 'bjb', 'name' => 'Bank BJB'],
+            ['code' => 'jatim', 'name' => 'Bank Jatim'],
+            ['code' => 'dki', 'name' => 'Bank DKI'],
+            ['code' => 'muamalat', 'name' => 'Bank Muamalat'],
+            ['code' => 'sinarmas', 'name' => 'Bank Sinarmas'],
+            ['code' => 'bukopin', 'name' => 'Bank KB Bukopin'],
+            ['code' => 'jago', 'name' => 'Bank Jago'],
+            ['code' => 'seabank', 'name' => 'SeaBank'],
+            ['code' => 'neo', 'name' => 'Bank Neo Commerce'],
+            ['code' => 'allo', 'name' => 'Allo Bank'],
+        ];
+
+        return response()->json([
+            'status' => 'success',
+            'data' => $banks,
+        ]);
+    }
+
+    /**
+     * Create a bank transfer
+     */
+    public function store(Request $request): JsonResponse
+    {
+        $request->validate([
+            'bank_code' => 'required|string',
+            'bank_name' => 'required|string',
+            'account_number' => 'required|string|min:5|max:30',
+            'account_name' => 'required|string|max:100',
+            'amount' => 'required|numeric|min:' . self::MIN_AMOUNT,
+            'notes' => 'nullable|string|max:200',
+            'pin' => 'nullable|string',
+            'biometric_auth' => 'nullable|boolean',
+        ]);
+
+        $user = $request->user();
+
+        // PIN validation
+        if ($user->pin_required && !$request->boolean('biometric_auth') && $user->pin !== $request->pin) {
+            return response()->json(['message' => 'PIN salah'], 422);
+        }
+
+        $amount = (float) $request->amount;
+        $fee = self::TOTAL_FEE;
+        $total = $amount + $fee;
+
+        // Balance check
+        if ((float) $user->balance < $total) {
+            return response()->json(['message' => 'Saldo tidak mencukupi'], 422);
+        }
+
+        $refId = 'TRF-' . Str::upper(Str::random(12));
+
+        $result = DB::transaction(function () use ($user, $request, $amount, $fee, $total, $refId) {
+            $user->decrement('balance', $total);
+
+            $bankTransfer = BankTransfer::create([
+                'user_id' => $user->id,
+                'bank_code' => $request->bank_code,
+                'bank_name' => $request->bank_name,
+                'account_number' => $request->account_number,
+                'account_name' => $request->account_name,
+                'amount' => $amount,
+                'fee' => $fee,
+                'total' => $total,
+                'notes' => $request->notes,
+                'status' => 'completed',
+                'reference_id' => $refId,
+            ]);
+
+            $transaction = Transaction::create([
+                'user_id' => $user->id,
+                'name' => 'Transfer ke ' . $request->bank_name,
+                'description' => 'Transfer ke ' . $request->account_name . ' - ' . $request->account_number . ' (' . $request->bank_name . ')',
+                'amount' => $total,
+                'type' => 'expense',
+                'category' => 'bank_transfer',
+                'order_id' => $refId,
+                'status' => 'completed',
+            ]);
+
+            return ['bank_transfer' => $bankTransfer, 'transaction' => $transaction];
+        });
+
+        return response()->json([
+            'message' => 'Transfer berhasil',
+            'data' => $result['bank_transfer'],
+            'transaction' => $result['transaction'],
+            'balance' => (float) $user->fresh()->balance,
+        ]);
+    }
+
+    /**
+     * Bank transfer inquiry - check account name and fees
+     */
+    public function inquiry(Request $request): JsonResponse
+    {
+        $request->validate([
+            'bank_code' => 'required|string',
+            'account_number' => 'required|string|min:5|max:30',
+            'amount' => 'required|numeric|min:' . self::MIN_AMOUNT,
+        ]);
+
+        $user = $request->user();
+
+        // Check feature enabled
+        if (!$user->transfer_verified) {
+            return response()->json(["status" => "error", "message" => "Fitur ini belum aktif di akun anda, silahkan hubungi admin"], 403);
+        }
+
+        // Check max per transfer
+        if ((float) $request->amount > self::MAX_AMOUNT) {
+            return response()->json(["status" => "error", "message" => "Maksimal transfer Rp 1.000.000 per transaksi"], 422);
+        }
+
+        // Check daily limits
+        $today = now()->startOfDay();
+        $todayTransfers = BankTransfer::where("user_id", $user->id)->where("status", "completed")->where("created_at", ">=", $today)->get();
+
+        if ($todayTransfers->count() >= self::DAILY_MAX_COUNT) {
+            return response()->json(["status" => "error", "message" => "Anda sudah mencapai batas maksimal 10 transaksi per hari"], 422);
+        }
+
+        if (($todayTransfers->sum("total") + (float) $request->amount) > self::DAILY_MAX_TOTAL) {
+            return response()->json(["status" => "error", "message" => "Anda sudah mencapai batas maksimal transfer Rp 10.000.000 per hari"], 422);
+        }
+
+        // Map bank code to loketbayar product code (DB + uppercase bank code)
+        $bankCode = strtoupper($request->bank_code);
+        $productCode = 'DB' . $bankCode;
+
+        // Call loketbayar directly without ref_id for disbursement inquiry
+        $service = app(LoketbayarService::class);
+
+        $result = $service->disbursementInquiry(
+            $productCode,
+            $request->account_number,
+            (int) $request->amount
+        );
+
+        // Check for error
+        if (isset($result['error'])) {
+            return response()->json([
+                'status' => 'error',
+                'message' => $result['error'],
+            ], 422);
+        }
+
+        return response()->json([
+            'status' => 'success',
+            'data' => [
+                'nama_penerima' => $result['customer_name'] ?? '-',
+                'nomor_rekening' => $request->account_number,
+                'bank' => $result['raw']['bank'] ?? $request->bank_code,
+                'nominal' => (float) ($result['nominal'] ?? $request->amount),
+                'admin' => (float) ($result['admin'] ?? 0),
+                'total' => (float) ($result['total'] ?? $request->amount),
+                'harga' => (float) ($result['selling_price'] ?? $result['total'] ?? $request->amount),
+                'ref_id' => $result['ref_id'] ?? null,
+                'kode_produk' => $productCode,
+            ],
+        ]);
+    }
+
+    /**
+     * Bank transfer payment - execute after inquiry
+     */
+    public function payment(Request $request): JsonResponse
+    {
+        $request->validate([
+            "kode_produk" => "required|string",
+            "account_number" => "required|string",
+            "ref_id" => "required|string",
+            "nominal" => "required|numeric",
+            "bank_name" => "required|string",
+            "account_name" => "required|string",
+            "amount" => "required|numeric",
+            "admin" => "required|numeric",
+            "pin" => "nullable|string",
+            "biometric_auth" => "nullable|boolean",
+            "notes" => "nullable|string|max:200",
+        ]);
+
+        $user = $request->user();
+
+        if ($user->pin_required && !$request->boolean("biometric_auth") && $user->pin !== $request->pin) {
+            return response()->json(["message" => "PIN salah"], 422);
+        }
+
+        $total = (float) $request->nominal;
+
+        if ((float) $user->balance < $total) {
+            return response()->json(["message" => "Saldo tidak mencukupi"], 422);
+        }
+
+        // Check feature enabled
+        if (!$user->transfer_verified) {
+            return response()->json(["status" => "error", "message" => "Fitur ini belum aktif di akun anda, silahkan hubungi admin"], 403);
+        }
+
+        // Check daily limits
+        $today = now()->startOfDay();
+        $todayTransfers = BankTransfer::where("user_id", $user->id)->where("status", "completed")->where("created_at", ">=", $today)->get();
+        if ($todayTransfers->count() >= self::DAILY_MAX_COUNT) {
+            return response()->json(["status" => "error", "message" => "Batas maksimal 10 transaksi per hari tercapai"], 422);
+        }
+        if (($todayTransfers->sum("total") + $total) > self::DAILY_MAX_TOTAL) {
+            return response()->json(["status" => "error", "message" => "Batas maksimal transfer Rp 10.000.000 per hari tercapai"], 422);
+        }
+
+        $service = app(LoketbayarService::class);
+        $result = $service->payBill(
+            $request->kode_produk,
+            $request->ref_id,
+            (int) $request->nominal,
+            $request->account_number
+        );
+
+        if (isset($result["error"])) {
+            return response()->json([
+                "status" => "error",
+                "message" => $result["error"],
+            ], 422);
+        }
+
+        $refId = $request->ref_id;
+        $amount = (float) $request->amount;
+        $admin = (float) $request->admin;
+
+        // Capture provider reference (reff/trxId) untuk display di detail
+        // transaksi. Field-field ini dikirim Loketbayar di response payBill.
+        $providerReff = $result['reff'] ?? $result['trxId'] ?? null;
+        $providerOrderId = $result['orderId'] ?? null;
+
+        // Bangun meta JSON untuk note. Field ini akan di-decode oleh
+        // TransactionController::show jadi `data.meta` dan dipakai client
+        // untuk menampilkan detail transfer (nama penerima, bank, admin, dll).
+        $bankMeta = array_filter([
+            'account_name'  => $request->account_name,
+            'account_number' => $request->account_number,
+            'bank_name'     => $request->bank_name,
+            'bank_code'     => $request->kode_produk,
+            'amount'        => $amount,
+            'admin'         => $admin,
+            'total'         => $total,
+            'notes'         => $request->notes,
+            'reff'          => $providerReff,
+            'provider_ref'  => $providerReff,
+            'provider_order_id' => $providerOrderId,
+        ], fn ($v) => $v !== null && $v !== '');
+
+        DB::transaction(function () use ($user, $request, $amount, $admin, $total, $refId, $providerReff, $bankMeta) {
+            $user->decrement("balance", $total);
+
+            BankTransfer::create([
+                "user_id" => $user->id,
+                "bank_code" => $request->kode_produk,
+                "bank_name" => $request->bank_name,
+                "account_number" => $request->account_number,
+                "account_name" => $request->account_name,
+                "amount" => $amount,
+                "fee" => $admin,
+                "total" => $total,
+                "notes" => $request->notes,
+                "status" => "completed",
+                "reference_id" => $refId,
+            ]);
+
+            Transaction::create([
+                "user_id" => $user->id,
+                "name" => "Transfer ke " . $request->bank_name,
+                "description" => "Transfer ke " . $request->account_name . " - " . $request->account_number . " (" . $request->bank_name . ")",
+                "amount" => $total,
+                "type" => "expense",
+                "category" => "bank_transfer",
+                "order_id" => $refId,
+                "status" => "completed",
+                "customer_no" => $request->account_number,
+                "provider_ref" => $providerReff,
+                "note" => json_encode($bankMeta),
+            ]);
+        });
+
+        return response()->json([
+            "message" => "Transfer berhasil",
+            "data" => [
+                "ref_id" => $refId,
+                "amount" => $amount,
+                "admin" => $admin,
+                "total" => $total,
+                "account_name" => $request->account_name,
+                "account_number" => $request->account_number,
+                "bank_name" => $request->bank_name,
+            ],
+            "balance" => (float) $user->fresh()->balance,
+        ]);
+    }
+
+}

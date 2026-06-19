@@ -1,0 +1,274 @@
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Http\Controllers\Controller;
+use App\Models\QrisTransaction;
+use App\Models\Topup;
+use App\Models\Transaction;
+use App\Services\DuitkuService;
+use App\Services\PushNotificationService;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+
+class DuitkuCallbackController extends Controller
+{
+    public function __construct(
+        private DuitkuService $duitkuService,
+        private PushNotificationService $pushNotificationService,
+    ) {
+    }
+
+    /**
+     * Handle Duitku callback (POST, x-www-form-urlencoded).
+     */
+    public function handle(Request $request)
+    {
+        $merchantCode   = $request->input("merchantCode");
+        $amount         = $request->input("amount");
+        $merchantOrderId = $request->input("merchantOrderId");
+        $resultCode     = $request->input("resultCode");
+        $reference      = $request->input("reference");
+        $signature      = $request->input("signature");
+
+        Log::info("Duitku callback received", [
+            "merchantOrderId" => $merchantOrderId,
+            "resultCode"      => $resultCode,
+            "reference"       => $reference,
+            "amount"          => $amount,
+        ]);
+
+        // Validate required parameters
+        if (empty($merchantCode) || empty($amount) || empty($merchantOrderId)) {
+            Log::warning("Duitku callback: bad parameter");
+            return response("Bad Parameter", 400);
+        }
+
+        // Try QRIS merchant transaction first
+        $qrisTx = QrisTransaction::where("reference_id", $merchantOrderId)->first();
+        if ($qrisTx) {
+            return $this->handleQrisMerchant($resultCode, $qrisTx, $reference);
+        }
+
+        // Try topup
+        $topup = Topup::where("reference_id", $merchantOrderId)->first();
+        if ($topup) {
+            if ($topup->status !== "pending") {
+                return response("OK", 200);
+            }
+
+            // resultCode: 00 = Success, 01 = Failed
+            if ($resultCode === "00") {
+                $this->handleTopupSuccess($topup, $reference);
+            } else {
+                $this->handleTopupFailed($topup);
+            }
+
+            return response("OK", 200);
+        }
+
+        // Try dynamic payment transaction (public /transactions endpoint)
+        $transaction = Transaction::where("order_id", $merchantOrderId)->first();
+        if (!$transaction) {
+            Log::warning("Duitku callback: order not found", ["merchantOrderId" => $merchantOrderId]);
+            return response("Not Found", 404);
+        }
+
+        if (($transaction->status ?? "pending") !== "pending") {
+            return response("OK", 200);
+        }
+
+        if ($resultCode === "00") {
+            $transaction->update([
+                "status" => "completed",
+                "provider_ref" => $reference ?: $transaction->provider_ref,
+            ]);
+        } else {
+            $transaction->update([
+                "status" => "failed",
+                "provider_ref" => $reference ?: $transaction->provider_ref,
+            ]);
+        }
+
+        $this->relayMerchantCallback($transaction->fresh(), $merchantOrderId, $resultCode, $reference, $amount);
+
+        return response("OK", 200);
+    }
+
+    private function relayMerchantCallback(Transaction $transaction, string $merchantOrderId, ?string $resultCode, ?string $reference, $amount): void
+    {
+        $callbackUrl = trim((string) ($transaction->callback_url ?? ""));
+        if ($callbackUrl === "") {
+            return;
+        }
+
+        // Prevent accidental self-callback loops.
+        if (str_contains($callbackUrl, "/api/callbacks/duitku")) {
+            Log::warning("Skip merchant callback relay to internal callback URL", [
+                "transaction_id" => $transaction->id,
+                "callback_url" => $callbackUrl,
+            ]);
+            return;
+        }
+
+        $payload = [
+            "status" => $transaction->status,
+            "transaction_code" => $transaction->order_id,
+        ];
+
+        try {
+            $response = Http::timeout(15)
+                ->acceptJson()
+                ->asJson()
+                ->post($callbackUrl, $payload);
+
+            Log::info("Merchant callback relayed", [
+                "transaction_id" => $transaction->id,
+                "order_id" => $transaction->order_id,
+                "callback_url" => $callbackUrl,
+                "status" => $response->status(),
+                "status_payload" => $payload,
+            ]);
+        } catch (\Throwable $e) {
+            Log::error("Merchant callback relay failed", [
+                "transaction_id" => $transaction->id,
+                "order_id" => $transaction->order_id,
+                "callback_url" => $callbackUrl,
+                "error" => $e->getMessage(),
+            ]);
+        }
+    }
+
+    /**
+     * Return URL handler (GET redirect from Duitku after payment page).
+     */
+    public function returnUrl(Request $request)
+    {
+        $merchantOrderId = $request->query("merchantOrderId");
+        $resultCode      = $request->query("resultCode");
+
+        Log::info("Duitku return redirect", [
+            "merchantOrderId" => $merchantOrderId,
+            "resultCode"      => $resultCode,
+        ]);
+
+        return response()->json([
+            "message" => "Payment processed",
+            "orderId" => $merchantOrderId,
+            "result"  => $resultCode,
+        ]);
+    }
+
+    // ── Topup Handlers ──
+
+    private function handleTopupSuccess(Topup $topup, ?string $reference): void
+    {
+        DB::transaction(function () use ($topup, $reference) {
+            $topup->update([
+                "status"     => "completed",
+                "gateway_id" => $reference,
+            ]);
+
+            $user = $topup->user;
+            $user->increment("balance", $topup->amount);
+            $user->increment("total_topup", $topup->amount);
+            $user->fresh()->recalculateLevel();
+
+            Transaction::create([
+                "user_id"  => $user->id,
+                "name"     => "Top Up via QRIS",
+                "amount"   => $topup->amount,
+                "type"     => "income",
+                "category" => "topup",
+                "order_id" => $topup->reference_id,
+            ]);
+        });
+
+        $user = $topup->user->fresh();
+        $this->pushNotificationService->sendToUser(
+            $user,
+            "Top up berhasil",
+            "Saldo Anda bertambah Rp " . number_format((float) $topup->amount, 0, ",", "."),
+            "topup",
+            "#1E88E5",
+            ["type" => "topup", "amount" => (string) $topup->amount]
+        );
+
+        Log::info("Duitku topup completed", ["topup_id" => $topup->id, "user_id" => $user->id]);
+    }
+
+    private function handleTopupFailed(Topup $topup): void
+    {
+        $topup->update(["status" => "failed"]);
+
+        $this->pushNotificationService->sendToUser(
+            $topup->user,
+            "Top up gagal",
+            "Top up Rp " . number_format((float) $topup->amount, 0, ",", ".") . " gagal diproses",
+            "topup",
+            "#E53935",
+            ["type" => "topup_failed"],
+        );
+    }
+
+    // ── QRIS Merchant Handlers ──
+
+    private function handleQrisMerchant(string $resultCode, QrisTransaction $qrisTx, ?string $reference)
+    {
+        if ($qrisTx->status !== "pending") {
+            return response("OK", 200);
+        }
+
+        if ($resultCode === "00") {
+            $this->handleQrisSuccess($qrisTx, $reference);
+        } else {
+            $qrisTx->update(["status" => "failed"]);
+        }
+
+        return response("OK", 200);
+    }
+
+    private function handleQrisSuccess(QrisTransaction $qrisTx, ?string $reference): void
+    {
+        $qrisTx->update([
+            "status"     => "completed",
+            "paid_at"    => now(),
+            "gateway_id" => $reference,
+        ]);
+
+        $merchant = $qrisTx->merchant;
+        $merchant->increment("qris_balance", $qrisTx->amount);
+
+        Transaction::create([
+            "user_id"     => $merchant->id,
+            "name"        => "Pembayaran QRIS Diterima",
+            "description" => "Pembayaran dari " . ($qrisTx->payer_name ?? "pelanggan") . " — Ref: " . $qrisTx->reference_id,
+            "amount"      => $qrisTx->amount,
+            "type"        => "income",
+            "category"    => "qris_payment",
+            "order_id"    => $qrisTx->reference_id,
+            "status"      => "completed",
+        ]);
+
+        $this->pushNotificationService->sendToUser(
+            $merchant->fresh(),
+            "Pembayaran QRIS diterima",
+            "Rp " . number_format((float) $qrisTx->amount, 0, ",", ".") . " dari " . ($qrisTx->payer_name ?? "pelanggan"),
+            "qris",
+            "#43A047",
+            [
+                "type"         => "qris_payment",
+                "amount"       => (string) $qrisTx->amount,
+                "reference_id" => $qrisTx->reference_id,
+            ],
+        );
+
+        Log::info("QRIS merchant payment completed via Duitku", [
+            "qris_tx_id"       => $qrisTx->id,
+            "merchant_user_id" => $merchant->id,
+            "amount"           => $qrisTx->amount,
+        ]);
+    }
+}

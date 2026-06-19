@@ -1,0 +1,214 @@
+@extends('admin.layouts.app')
+@section('title', 'Laporan & Laba')
+@section('breadcrumb')
+<li class="breadcrumb-item active">Laporan</li>
+@endsection
+
+@section('content')
+{{-- Period Filter --}}
+<div class="card">
+    <div class="card-body py-2">
+        <form action="" method="GET" class="form-inline">
+            <label class="mr-2">Periode:</label>
+            <select name="period" class="form-control form-control-sm mr-2" onchange="this.form.submit()">
+                <option value="daily" {{ $period === 'daily' ? 'selected' : '' }}>Harian</option>
+                <option value="weekly" {{ $period === 'weekly' ? 'selected' : '' }}>Mingguan</option>
+                <option value="monthly" {{ $period === 'monthly' ? 'selected' : '' }}>Bulanan</option>
+            </select>
+            <label class="mr-2">Tahun:</label>
+            <select name="year" class="form-control form-control-sm mr-2" onchange="this.form.submit()">
+                @for($y = date('Y'); $y >= 2024; $y--)
+                    <option value="{{ $y }}" {{ $year == $y ? 'selected' : '' }}>{{ $y }}</option>
+                @endfor
+            </select>
+            @if($period === 'daily')
+            <label class="mr-2">Bulan:</label>
+            <select name="month" class="form-control form-control-sm" onchange="this.form.submit()">
+                @for($m = 1; $m <= 12; $m++)
+                    <option value="{{ str_pad($m, 2, '0', STR_PAD_LEFT) }}" {{ $month == str_pad($m, 2, '0', STR_PAD_LEFT) ? 'selected' : '' }}>
+                        {{ \Carbon\Carbon::create(null, $m)->locale('id')->translatedFormat('F') }}
+                    </option>
+                @endfor
+            </select>
+            @endif
+        </form>
+    </div>
+</div>
+
+{{-- Profit Summary Cards --}}
+<div class="row">
+    <div class="col-lg-3 col-6">
+        <div class="small-box bg-success">
+            <div class="inner">
+                <h4>Rp {{ number_format($ppobProfit->profit ?? 0, 0, ',', '.') }}</h4>
+                <p>Laba PPOB</p>
+            </div>
+            <div class="icon"><i class="fas fa-money-bill-wave"></i></div>
+            <div class="small-box-footer">
+                {{ number_format($ppobProfit->count ?? 0) }} transaksi |
+                Jual: Rp {{ number_format($ppobProfit->total_selling ?? 0, 0, ',', '.') }} |
+                Beli: Rp {{ number_format($ppobProfit->total_buying ?? 0, 0, ',', '.') }}
+            </div>
+        </div>
+    </div>
+    <div class="col-lg-3 col-6">
+        <div class="small-box bg-info">
+            <div class="inner">
+                <h4>Rp {{ number_format($transferFeeIncome ?? 0, 0, ',', '.') }}</h4>
+                <p>Fee Transfer Bank</p>
+            </div>
+            <div class="icon"><i class="fas fa-university"></i></div>
+            <div class="small-box-footer">Biaya admin per transfer</div>
+        </div>
+    </div>
+    <div class="col-lg-3 col-6">
+        <div class="small-box bg-primary">
+            <div class="inner">
+                <h4>Rp {{ number_format($topupSummary->total ?? 0, 0, ',', '.') }}</h4>
+                <p>Volume Top-up</p>
+            </div>
+            <div class="icon"><i class="fas fa-arrow-up"></i></div>
+            <div class="small-box-footer">{{ number_format($topupSummary->count ?? 0) }} top-up</div>
+        </div>
+    </div>
+    <div class="col-lg-3 col-6">
+        <div class="small-box bg-teal">
+            <div class="inner">
+                <h4>Rp {{ number_format($qrisIncome->total ?? 0, 0, ',', '.') }}</h4>
+                <p>Volume QRIS</p>
+            </div>
+            <div class="icon"><i class="fas fa-qrcode"></i></div>
+            <div class="small-box-footer">{{ number_format($qrisIncome->count ?? 0) }} transaksi</div>
+        </div>
+    </div>
+</div>
+
+{{-- Revenue Chart --}}
+<div class="card">
+    <div class="card-header border-0">
+        <h3 class="card-title">Grafik Pemasukan vs Pengeluaran</h3>
+    </div>
+    <div class="card-body">
+        <canvas id="revenueChart" height="300"></canvas>
+    </div>
+</div>
+
+{{-- Category Breakdown --}}
+<div class="row">
+    <div class="col-lg-6">
+        <div class="card">
+            <div class="card-header border-0">
+                <h3 class="card-title">Breakdown per Kategori</h3>
+            </div>
+            <div class="card-body p-0">
+                <table class="table table-sm table-striped">
+                    <thead><tr><th>Kategori</th><th>Jumlah Transaksi</th><th>Total Nominal</th></tr></thead>
+                    <tbody>
+                        @forelse($categoryBreakdown as $cat)
+                        <tr>
+                            <td>{{ $cat->category }}</td>
+                            <td>{{ number_format($cat->count) }}</td>
+                            <td>Rp {{ number_format($cat->total, 0, ',', '.') }}</td>
+                        </tr>
+                        @empty
+                        <tr><td colspan="3" class="text-center text-muted">Tidak ada data</td></tr>
+                        @endforelse
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+    <div class="col-lg-6">
+        <div class="card">
+            <div class="card-header border-0">
+                <h3 class="card-title">Distribusi Kategori</h3>
+            </div>
+            <div class="card-body">
+                <canvas id="categoryChart" height="250"></canvas>
+            </div>
+        </div>
+    </div>
+</div>
+
+{{-- Total Profit Summary --}}
+<div class="card bg-gradient-dark">
+    <div class="card-body">
+        <div class="row">
+            <div class="col-md-6">
+                <h5 class="text-white">Ringkasan Laba Periode {{ $startDate->format('d M Y') }} - {{ $endDate->format('d M Y') }}</h5>
+            </div>
+            <div class="col-md-6 text-right">
+                @php
+                    $totalProfit = ($ppobProfit->profit ?? 0) + ($transferFeeIncome ?? 0);
+                @endphp
+                <h3 class="text-white">Total Laba Bersih: Rp {{ number_format($totalProfit, 0, ',', '.') }}</h3>
+                <p class="text-white-50">PPOB + Fee Transfer Bank</p>
+            </div>
+        </div>
+    </div>
+</div>
+@endsection
+
+@push('js')
+<script>
+document.addEventListener('DOMContentLoaded', function() {
+    const chartData = @json($revenueChart);
+
+    new Chart(document.getElementById('revenueChart'), {
+        type: 'line',
+        data: {
+            labels: chartData.map(d => d.period_label),
+            datasets: [
+                {
+                    label: 'Pemasukan',
+                    data: chartData.map(d => d.income),
+                    borderColor: 'rgba(40, 167, 69, 1)',
+                    backgroundColor: 'rgba(40, 167, 69, 0.1)',
+                    fill: true,
+                    tension: 0.3
+                },
+                {
+                    label: 'Pengeluaran',
+                    data: chartData.map(d => d.expense),
+                    borderColor: 'rgba(220, 53, 69, 1)',
+                    backgroundColor: 'rgba(220, 53, 69, 0.1)',
+                    fill: true,
+                    tension: 0.3
+                }
+            ]
+        },
+        options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            scales: {
+                y: { beginAtZero: true, ticks: { callback: v => 'Rp ' + v.toLocaleString('id-ID') } }
+            },
+            plugins: {
+                tooltip: { callbacks: { label: ctx => ctx.dataset.label + ': Rp ' + ctx.raw.toLocaleString('id-ID') } }
+            }
+        }
+    });
+
+    const catData = @json($categoryBreakdown);
+    const colors = ['#007bff','#28a745','#ffc107','#dc3545','#17a2b8','#6f42c1','#fd7e14','#20c997','#6c757d','#e83e8c'];
+    new Chart(document.getElementById('categoryChart'), {
+        type: 'pie',
+        data: {
+            labels: catData.map(c => c.category),
+            datasets: [{
+                data: catData.map(c => c.total),
+                backgroundColor: catData.map((_, i) => colors[i % colors.length]),
+            }]
+        },
+        options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            plugins: {
+                legend: { position: 'right' },
+                tooltip: { callbacks: { label: ctx => ctx.label + ': Rp ' + ctx.raw.toLocaleString('id-ID') } }
+            }
+        }
+    });
+});
+</script>
+@endpush

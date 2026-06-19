@@ -1,0 +1,85 @@
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Http\Controllers\Controller;
+use App\Models\Topup;
+use App\Models\Transaction;
+use App\Models\User;
+use App\Services\SipayService;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+
+class SipayCallbackController extends Controller
+{
+    public function handle(Request $request): JsonResponse
+    {
+        $payload = $request->all();
+        $signature = $payload['signature'] ?? '';
+
+        Log::info('SiPay callback received', ['partner_ref' => $payload['partner_ref'] ?? null, 'status' => $payload['status'] ?? null]);
+
+        // Validate signature
+        $service = app(SipayService::class);
+        if (!$service->validateSignature($payload, $signature)) {
+            Log::warning('SiPay callback invalid signature');
+            return response()->json(['status' => false, 'message' => 'Invalid signature'], 403);
+        }
+
+        $partnerRef = $payload['partner_ref'] ?? null;
+        $status = strtoupper($payload['status'] ?? '');
+
+        if (!$partnerRef) {
+            return response()->json(['status' => false, 'message' => 'Missing partner_ref'], 400);
+        }
+
+        // Find topup by reference_id
+        $topup = Topup::where('reference_id', $partnerRef)->first();
+        if (!$topup) {
+            Log::warning('SiPay callback: topup not found', ['partner_ref' => $partnerRef]);
+            return response()->json(['status' => false, 'message' => 'Transaction not found'], 404);
+        }
+
+        // Already processed
+        if ($topup->status === 'completed') {
+            return response()->json(['status' => true, 'message' => 'Already processed']);
+        }
+
+        if ($status === 'PAID') {
+            DB::transaction(function () use ($topup, $payload) {
+                $topup->update([
+                    'status' => 'completed',
+                    'paid_at' => $payload['paid_at'] ?? now(),
+                    'provider_ref' => $payload['reference_no'] ?? null,
+                ]);
+
+                // Add balance to user
+                $user = User::find($topup->user_id);
+                if ($user) {
+                    $user->increment('balance', $topup->amount);
+
+                    // Record transaction
+                    Transaction::create([
+                        'user_id' => $user->id,
+                        'name' => 'Top Up via QRIS',
+                        'description' => 'Top Up saldo via QRIS SiPay',
+                        'amount' => $topup->amount,
+                        'type' => 'income',
+                        'category' => 'topup',
+                        'order_id' => $topup->reference_id,
+                        'status' => 'completed',
+                    ]);
+                }
+            });
+
+            Log::info('SiPay callback: topup completed', ['partner_ref' => $partnerRef, 'amount' => $topup->amount]);
+        } elseif ($status === 'EXPIRED') {
+            $topup->update(['status' => 'expired']);
+            Log::info('SiPay callback: topup expired', ['partner_ref' => $partnerRef]);
+        }
+
+        return response()->json(['status' => true, 'message' => 'Callback received']);
+    }
+}

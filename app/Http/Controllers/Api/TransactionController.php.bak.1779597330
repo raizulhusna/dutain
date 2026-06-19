@@ -1,0 +1,290 @@
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Http\Controllers\Controller;
+use App\Models\Transaction;
+use App\Models\User;
+use App\Services\DuitkuService;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
+
+class TransactionController extends Controller
+{
+    // Map channel code to category (aligned with Duitku payment methods).
+    private const CATEGORY_MAP = [
+        "BC" => "bank", "M2" => "bank", "VA" => "bank", "I1" => "bank",
+        "B1" => "bank", "BT" => "bank", "A1" => "bank", "AG" => "bank",
+        "NC" => "bank", "BR" => "bank", "S1" => "bank", "DM" => "bank",
+        "BV" => "bank",
+        "OV" => "ewallet", "SA" => "ewallet", "LF" => "ewallet",
+        "LA" => "ewallet", "DA" => "ewallet",
+        "SP" => "qris", "NQ" => "qris", "GQ" => "qris", "SQ" => "qris",
+        "FT" => "retail", "IR" => "retail",
+        "VC" => "credit_card",
+    ];
+
+    private function resolveTargetUser(Request $request): User
+    {
+        $request->validate([
+            'user_id' => 'required|integer|exists:users,id',
+        ]);
+
+        return User::findOrFail((int) $request->user_id);
+    }
+
+    public function store(Request $request)
+    {
+
+        $request->validate([
+            'user_id' => 'required|integer|exists:users,id',
+            'amount' => 'required|integer|min:1000',
+            'payment_channel' => 'required|string|max:5',
+            'external_id' => 'nullable|string|max:100',
+            'description' => 'nullable|string|max:500',
+            'customer_name' => 'nullable|string|max:255',
+            'customer_email' => 'nullable|email|max:255',
+            'customer_phone' => 'nullable|string|max:20',
+            'callback_url' => 'nullable|url|max:255',
+            'success_url' => 'nullable|url|max:255',
+            'metadata' => 'nullable|array',
+        ]);
+
+        $user = $this->resolveTargetUser($request);
+        $externalId = $request->external_id ?: 'PAY-' . Str::upper(Str::random(12));
+        $paymentChannel = strtoupper(trim((string) $request->payment_channel));
+        $category = self::CATEGORY_MAP[$paymentChannel] ?? 'other';
+
+        try {
+            // Use dynamic payment channel code (e.g. SP, VA, OV, etc).
+            $payment = app(DuitkuService::class)->createPayment(
+                (int) $request->amount,
+                $externalId,
+                $paymentChannel,
+                $request->customer_name ?: $user->name,
+                $request->customer_email ?: ($user->email ?? ''),
+                null,
+                $request->success_url,
+                60,
+            );
+        } catch (\Throwable $e) {
+            Log::error('Failed to create channel payment transaction', [
+                'user_id' => $user->id,
+                'payment_channel' => $paymentChannel,
+                'error' => $e->getMessage(),
+            ]);
+
+            return response()->json([
+                'status' => 'error',
+                'message' => 'Gagal membuat transaksi',
+            ], 500);
+        }
+
+        $transaction = Transaction::create([
+            'user_id' => $user->id,
+            'name' => $request->description ?: 'Pembayaran via OnixPayz',
+            'description' => $request->description,
+            'amount' => $request->amount,
+            'type' => 'income',
+            'category' => 'payment_' . $category,
+            'order_id' => $externalId,
+            'provider_ref' => $payment['reference_id'] ?? $payment['reference'] ?? $payment['id'] ?? null,
+            'customer_no' => $request->customer_phone,
+            'callback_url' => $request->callback_url,
+            'status' => 'pending',
+        ]);
+
+        return response()->json([
+            'status' => 'success',
+            'message' => 'Transaksi berhasil dibuat',
+            'data' => [
+                'transaction' => $transaction,
+                'payment' => [
+                    'reference_id' => $payment['reference_id'] ?? null,
+                    'payment_channel' => $paymentChannel,
+                    'category' => $category,
+                    'payment_url' => $payment['payment_url'] ?? null,
+                    'va_number' => $payment['va_number'] ?? null,
+                    'qris_string' => $payment['qris_string'] ?? null,
+                    'amount' => $payment['amount'] ?? (int) $request->amount,
+                    'status' => 'pending',
+                ],
+            ],
+        ], 201);
+    }
+
+    public function index(Request $request)
+    {
+        $query = $request->user()->transactions()->whereNotIn("category", ["qris_payment", "qris_withdraw"])->latest();
+
+        if ($request->has('type')) {
+            $query->where('type', $request->type);
+        }
+
+        if ($request->has('category')) {
+            $query->where('category', $request->category);
+        }
+
+        return response()->json($query->paginate(25));
+    }
+
+    public function storeQris(Request $request)
+    {
+        $request->validate([
+            'user_id' => 'required|integer|exists:users,id',
+            'amount' => 'required|integer|min:1000',
+            'payment_channel' => 'required|string|max:5',
+            'external_id' => 'nullable|string|max:100',
+            'description' => 'nullable|string|max:500',
+            'customer_name' => 'nullable|string|max:255',
+            'customer_email' => 'nullable|email|max:255',
+            'customer_phone' => 'nullable|string|max:20',
+            'callback_url' => 'nullable|url|max:255',
+            'success_url' => 'nullable|url|max:255',
+            'expires_in' => 'nullable|integer|min:1|max:1440',
+            'metadata' => 'nullable|array',
+        ]);
+
+        $user = $this->resolveTargetUser($request);
+        $externalId = $request->external_id ?: 'QRIS-' . Str::upper(Str::random(12));
+        $paymentChannel = strtoupper(trim((string) $request->payment_channel));
+        $category = self::CATEGORY_MAP[$paymentChannel] ?? 'other';
+
+        if ($category !== 'qris') {
+            return response()->json([
+                'message' => 'payment_channel harus channel QRIS (contoh: SP, NQ, GQ, SQ)',
+            ], 422);
+        }
+
+        try {
+            // QRIS transaction with requested channel code (SP/NQ/GQ/SQ).
+            $payment = app(DuitkuService::class)->createPayment(
+                (int) $request->amount,
+                $externalId,
+                $paymentChannel,
+                $request->customer_name ?: $user->name,
+                $request->customer_email ?: ($user->email ?? ''),
+                null,
+                $request->success_url,
+                (int) ($request->expires_in ?: 60),
+            );
+        } catch (\Throwable $e) {
+            Log::error('Failed to create dynamic QRIS transaction', [
+                'user_id' => $user->id,
+                'payment_channel' => $paymentChannel,
+                'error' => $e->getMessage(),
+            ]);
+
+            return response()->json([
+                'status' => 'error',
+                'message' => 'Gagal membuat transaksi QRIS',
+            ], 500);
+        }
+
+        $transaction = Transaction::create([
+            'user_id' => $user->id,
+            'name' => $request->description ?: 'Pembayaran QRIS via OnixPayz',
+            'description' => $request->description,
+            'amount' => $request->amount,
+            'type' => 'income',
+            'category' => 'qris',
+            'order_id' => $externalId,
+            'provider_ref' => $payment['reference_id'] ?? $payment['reference'] ?? $payment['id'] ?? null,
+            'customer_no' => $request->customer_phone,
+            'callback_url' => $request->callback_url,
+            'status' => 'pending',
+        ]);
+
+        return response()->json([
+            'status' => 'success',
+            'message' => 'Transaksi QRIS berhasil dibuat',
+            'data' => [
+                'transaction' => $transaction,
+                'payment' => [
+                    'id' => $payment['id'] ?? null,
+                    'reference_id' => $payment['reference_id'] ?? ($payment['reference'] ?? null),
+                    'external_id' => $externalId,
+                    'status' => 'pending',
+                    'payment_channel' => $paymentChannel,
+                    'amount' => $payment['amount'] ?? (int) $request->amount,
+                    'qris_string' => $payment['qris_string'] ?? ($payment['qr_string'] ?? null),
+                    'payment_url' => $payment['payment_url'] ?? null,
+                    'expires_at' => now()->addMinutes((int) ($request->expires_in ?: 60))->toIso8601String(),
+                ],
+            ],
+        ], 201);
+    }
+
+    public function channels(Request $request, DuitkuService $duitkuService)
+    {
+        $request->validate([
+            'amount' => 'required|integer|min:1000',
+        ]);
+
+        try {
+            $methods = $duitkuService->getPaymentMethods((int) $request->amount);
+        } catch (\Throwable $e) {
+            Log::error('Failed to get payment channels', ['error' => $e->getMessage()]);
+            return response()->json(['message' => 'Gagal memuat channel pembayaran'], 500);
+        }
+
+        $grouped = [];
+        foreach ($methods as $m) {
+            $code = strtoupper((string) ($m['paymentMethod'] ?? ''));
+            $cat = self::CATEGORY_MAP[$code] ?? 'other';
+            $grouped[$cat][] = [
+                'code' => $code,
+                'name' => $m['paymentName'] ?? $code,
+                'image' => $m['paymentImage'] ?? null,
+                'fee' => $m['totalFee'] ?? '0',
+            ];
+        }
+
+        $labels = [
+            'bank' => 'Virtual Account',
+            'ewallet' => 'E-Wallet',
+            'qris' => 'QRIS',
+            'retail' => 'Retail',
+            'credit_card' => 'Kartu Kredit',
+            'other' => 'Lainnya',
+        ];
+
+        $result = [];
+        foreach ($labels as $key => $label) {
+            if (!empty($grouped[$key])) {
+                $result[] = [
+                    'category' => $key,
+                    'label' => $label,
+                    'channels' => $grouped[$key],
+                ];
+            }
+        }
+
+        return response()->json([
+            'status' => 'success',
+            'data' => $result,
+        ]);
+    }
+
+    public function show(Request $request, $id)
+    {
+        $transaction = $request->user()->transactions()->findOrFail($id);
+        return response()->json(['transaction' => $transaction]);
+    }
+
+    public function updateNote(Request $request, $id)
+    {
+        $request->validate([
+            'note' => 'nullable|string|max:500',
+        ]);
+
+        $transaction = $request->user()->transactions()->findOrFail($id);
+        $transaction->update(['note' => $request->note]);
+
+        return response()->json([
+            'message' => 'Catatan berhasil diperbarui',
+            'transaction' => $transaction,
+        ]);
+    }
+}

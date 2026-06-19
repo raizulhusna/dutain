@@ -1,0 +1,65 @@
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+
+class LoketbayarProduct extends Model
+{
+    protected $table = 'loketbayar_products';
+
+    protected $fillable = [
+        'product_code',
+        'product_name',
+        'category',
+        'group_name',
+        'operator_name',
+        'product_type',
+        'custom_name',
+        'price',
+        'price_level_1', 'price_level_2',
+        'price_level_3',
+        'custom_price',
+        'admin',
+        'fee',
+        'promo_price',
+        'promo_start_date',
+        'promo_end_date',
+        'is_active',
+        'cmd',
+    ];
+
+    protected $casts = [
+        'price'            => 'decimal:2',
+        'price_level_1', 'price_level_1'    => 'decimal:2',
+        'price_level_2'    => 'decimal:2',
+        'price_level_3'    => 'decimal:2',
+        'admin'            => 'decimal:2',
+        'fee'              => 'decimal:2',
+        'custom_price'     => 'decimal:2',
+        'promo_price'      => 'decimal:2',
+        'promo_start_date' => 'date:Y-m-d',
+        'promo_end_date'   => 'date:Y-m-d',
+        'is_active'        => 'boolean',
+    ];
+
+    public function scopeActive($query)
+    {
+        return $query->where('is_active', true);
+    }
+
+    public function scopePrepaid($query)
+    {
+        return $query->where('cmd', 'prepaid');
+    }
+
+    public function scopePasca($query)
+    {
+        return $query->where('cmd', 'pasca');
+    }
+
+    public function scopeByCategory($query, string $category)
+    {
+        return $query->where('category', $category);
+    }
+}

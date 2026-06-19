@@ -1,0 +1,117 @@
+<?php
+
+namespace App\Http\Controllers\Admin;
+
+use App\Http\Controllers\Controller;
+use App\Models\BankTransfer;
+use App\Models\DigiflazzProduct;
+use App\Models\QrisTransaction;
+use App\Models\Topup;
+use App\Models\Transaction;
+use App\Models\Transfer;
+use Carbon\Carbon;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+
+class ReportController extends Controller
+{
+    public function index(Request $request)
+    {
+        $period = $request->get('period', 'monthly');
+        $year = $request->get('year', date('Y'));
+        $month = $request->get('month', date('m'));
+
+        // Revenue & profit overview
+        if ($period === 'daily') {
+            $startDate = Carbon::create($year, $month, 1)->startOfMonth();
+            $endDate = $startDate->copy()->endOfMonth();
+        } elseif ($period === 'weekly') {
+            $startDate = Carbon::now()->subWeeks(12)->startOfWeek();
+            $endDate = Carbon::now()->endOfWeek();
+        } else {
+            $startDate = Carbon::create($year, 1, 1)->startOfYear();
+            $endDate = Carbon::create($year, 12, 31)->endOfYear();
+        }
+
+        // PPOB profit calculation
+        $ppobProfit = Transaction::join('digiflazz_products', function ($join) {
+                $join->on('transactions.name', '=', 'digiflazz_products.product_name');
+            })
+            ->where('transactions.category', 'ppob')
+            ->where('transactions.type', 'expense')
+            ->where('transactions.status', 'completed')
+            ->whereBetween('transactions.created_at', [$startDate, $endDate])
+            ->select(
+                DB::raw('SUM(transactions.amount) as total_selling'),
+                DB::raw('SUM(digiflazz_products.price) as total_buying'),
+                DB::raw('SUM(transactions.amount - digiflazz_products.price) as profit'),
+                DB::raw('COUNT(*) as count')
+            )
+            ->first();
+
+        // Transfer fee income
+        $transferFeeIncome = BankTransfer::whereBetween('created_at', [$startDate, $endDate])
+            ->where('status', 'completed')
+            ->sum('fee');
+
+        // Top-up summary
+        $topupSummary = Topup::whereBetween('created_at', [$startDate, $endDate])
+            ->where('status', 'completed')
+            ->select(
+                DB::raw('COUNT(*) as count'),
+                DB::raw('SUM(amount) as total')
+            )
+            ->first();
+
+        // QRIS merchant income
+        $qrisIncome = QrisTransaction::whereBetween('created_at', [$startDate, $endDate])
+            ->where('status', 'completed')
+            ->select(
+                DB::raw('COUNT(*) as count'),
+                DB::raw('SUM(amount) as total')
+            )
+            ->first();
+
+        // Chart data by period
+        if ($period === 'daily') {
+            $groupFormat = '%Y-%m-%d';
+            $chartQuery = DB::raw("DATE_FORMAT(created_at, '{$groupFormat}') as period_label");
+        } elseif ($period === 'weekly') {
+            $groupFormat = '%x-W%v';
+            $chartQuery = DB::raw("DATE_FORMAT(created_at, '{$groupFormat}') as period_label");
+        } else {
+            $groupFormat = '%Y-%m';
+            $chartQuery = DB::raw("DATE_FORMAT(created_at, '{$groupFormat}') as period_label");
+        }
+
+        $revenueChart = Transaction::select(
+                $chartQuery,
+                DB::raw('SUM(CASE WHEN type = "income" THEN amount ELSE 0 END) as income'),
+                DB::raw('SUM(CASE WHEN type = "expense" THEN amount ELSE 0 END) as expense'),
+                DB::raw('COUNT(*) as count')
+            )
+            ->whereBetween('created_at', [$startDate, $endDate])
+            ->groupBy('period_label')
+            ->orderBy('period_label')
+            ->get();
+
+        // Category breakdown
+        $categoryBreakdown = Transaction::select(
+                'category',
+                DB::raw('SUM(amount) as total'),
+                DB::raw('COUNT(*) as count')
+            )
+            ->whereBetween('created_at', [$startDate, $endDate])
+            ->whereNotNull('category')
+            ->where('category', '!=', '')
+            ->groupBy('category')
+            ->orderByDesc('total')
+            ->get();
+
+        return view('admin.reports.index', compact(
+            'period', 'year', 'month', 'startDate', 'endDate',
+            'ppobProfit', 'transferFeeIncome', 'topupSummary', 'qrisIncome',
+            'revenueChart', 'categoryBreakdown'
+        ));
+    }
+}

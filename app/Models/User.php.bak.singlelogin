@@ -1,0 +1,112 @@
+<?php
+
+namespace App\Models;
+
+// use Illuminate\Contracts\Auth\MustVerifyEmail;
+use Database\Factories\UserFactory;
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Attributes\Hidden;
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Foundation\Auth\User as Authenticatable;
+use Illuminate\Notifications\Notifiable;
+use Laravel\Sanctum\HasApiTokens;
+
+#[Fillable(['name', 'email', 'password', 'phone', 'date_of_birth', 'gender', 'address', 'avatar', 'pin', 'pin_required', 'balance', 'level', 'kyc_verified', 'kyc_ktp', 'kyc_selfie', 'kyc_status', 'total_topup', 'coins', 'qris_balance', 'qris_merchant_active', 'kredit_verified', 'kredit_limit', 'transfer_verified', 'is_admin', 'admin_access_mode', 'language', 'face_id_enabled', 'dark_mode', 'device_id', 'fcm_token'])]
+#[Hidden(['password', 'remember_token', 'pin'])]
+class User extends Authenticatable
+{
+    /** @use HasFactory<UserFactory> */
+    use HasFactory, Notifiable, HasApiTokens;
+
+    protected $appends = ['has_pin', 'pin_required'];
+
+    protected $hidden = ['password', 'remember_token', 'pin', 'kyc_ktp', 'kyc_selfie'];
+
+    public function getHasPinAttribute(): bool
+    {
+        return !empty($this->pin);
+    }
+
+    public function getPinRequiredAttribute(): bool
+    {
+        return (bool) ($this->attributes['pin_required'] ?? true);
+    }
+
+    protected function casts(): array
+    {
+        return [
+            'email_verified_at' => 'datetime',
+            'password' => 'hashed',
+            'date_of_birth' => 'date',
+            'balance' => 'decimal:2',
+            'total_topup' => 'decimal:2',
+            'coins' => 'integer',
+            'qris_balance' => 'decimal:2',
+            'qris_merchant_active' => 'boolean',
+            'kyc_verified' => 'boolean',
+            'kredit_verified' => 'boolean',
+            'kredit_limit' => 'decimal:2',
+            'transfer_verified' => 'boolean',
+            'face_id_enabled' => 'boolean',
+            'dark_mode' => 'boolean',
+            'pin_required' => 'boolean',
+            'is_admin' => 'boolean',
+        ];
+    }
+
+    public function isReadOnlyAdmin(): bool
+    {
+        return (bool) $this->is_admin && $this->admin_access_mode === 'read-only';
+    }
+
+    public function transactions()
+    {
+        return $this->hasMany(Transaction::class);
+    }
+
+    public function topups()
+    {
+        return $this->hasMany(Topup::class);
+    }
+
+    public function contacts()
+    {
+        return $this->hasMany(Contact::class);
+    }
+
+    public function notifications()
+    {
+        return $this->hasMany(Notification::class);
+    }
+
+    /**
+     * Recalculate and update user level based on total_topup and kyc_verified.
+     */
+    public function recalculateLevel(): string
+    {
+        $totalTopup = (float) $this->total_topup;
+        $kyc = (bool) $this->kyc_verified;
+
+        if ($kyc && $totalTopup >= 2500000) {
+            $level = 'platinum';
+        } elseif ($kyc && $totalTopup >= 500000) {
+            $level = 'gold';
+        } else {
+            $level = 'bronze';
+        }
+
+        if ($this->level !== $level) {
+            $this->update(['level' => $level]);
+        }
+
+        return $level;
+    }
+
+    /**
+     * Get the price field name for this user's level.
+     */
+    public function getPriceField(): string
+    {
+        return 'price_' . ($this->level ?? 'bronze');
+    }
+}

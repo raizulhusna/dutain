@@ -1,0 +1,740 @@
+<?php
+
+namespace App\Livewire\Admin\Products;
+
+use App\Livewire\Admin\DataTableComponent;
+use App\Models\LoketbayarBrand;
+use App\Models\LoketbayarProduct;
+use App\Models\PpobCategory;
+use Livewire\Attributes\Layout;
+use Livewire\Attributes\Title;
+use Livewire\Attributes\Url;
+use Livewire\WithFileUploads;
+
+#[Layout('admin.layouts.app', ['pageTitle' => 'Produk Loket Bayar'])]
+#[Title('Loket Bayar - Modipay Admin')]
+class LoketBayar extends DataTableComponent
+{
+    use WithFileUploads;
+
+    #[Url]
+    public string $category = '';
+
+    #[Url]
+    public string $cmd = '';
+
+    #[Url]
+    public string $operator = '';
+
+    public array   $categories     = [];
+    public array   $bulkCategories = [];
+    public array   $selected       = [];
+    public array   $pageIds        = [];
+    public string  $bulkCategory   = '';
+    public string  $bulkOperator   = '';
+
+    // Add product modal
+    public bool   $showAddModal    = false;
+    public string $newCode         = '';
+    public string $newName         = '';
+    public string $newCategory     = '';
+    public string $newOperator     = '';
+    public string $newPrice        = '';
+    public string $newAdmin        = '0';
+    public string $newFee          = '0';
+    public string $newPriceLevel1 = '';
+    public string $newPriceLevel2 = '';
+    public string $newPriceLevel3 = '';
+    public string $newPromoPrice  = '';
+    public string $newPromoStart  = '';
+    public string $newPromoEnd    = '';
+    public string $newCmd          = 'prepaid';
+    public bool   $newIsActive     = true;
+
+    // Import state
+    public $csvFile          = null;
+    public array $importRows  = [];
+    public array $importErrors= [];
+    public bool  $importReady = false;
+
+    // Delete-all state
+    public bool $confirmDeleteAll = false;
+
+    // Duplicate filter
+    public bool $showDuplicates = false;
+    public bool $confirmDeleteDuplicates = false;
+
+    public array $operators = [];
+    // Bulk Pricing Modal
+    public bool   $showBulkPricingModal = false;
+    public string $bulkPricingMode      = "percentage"; // "percentage" | "fixed"
+    public string $bulkPricingAction    = "add";        // "add" | "subtract" | "replace"
+    public string $bulkPricingValue     = "";
+    public bool   $bulkApplyLevel1      = true;
+    public bool   $bulkApplyLevel2      = true;
+    public bool   $bulkApplyLevel3      = true;
+
+    // Promo Modal (bulk)
+    public bool   $showPromoModal = false;
+    public string $bulkPromoType  = "fixed"; // "fixed" | "percentage"
+    public string $bulkPromoValue = "";
+    public string $bulkPromoStart = "";
+    public string $bulkPromoEnd   = "";
+
+    // Single delete confirmation
+    public ?int   $confirmDeleteId = null;
+
+
+    public function mount(): void
+    {
+        $this->loadCategories();
+    }
+
+    private function loadCategories(): void
+    {
+        $this->categories = LoketbayarProduct::select('category')
+            ->distinct()->orderBy('category')->pluck('category')->toArray();
+
+        $this->operators = LoketbayarBrand::orderBy('name')->pluck('name')->toArray();
+
+        $this->bulkCategories = PpobCategory::whereNotNull('category')
+            ->where('category', '!=', '')->orderBy('sort_order')->get()
+            ->unique('category')
+            ->map(fn($c) => ['value' => $c->category, 'label' => $c->name])
+            ->values()->toArray();
+    }
+
+    public function updatedSearch(): void    { $this->resetPage(); $this->clearSelected(); }
+    public function updatedPerPage(): void   { $this->resetPage(); $this->clearSelected(); }
+    public function updatedCategory(): void  { $this->resetPage(); $this->clearSelected(); }
+    public function updatedCmd(): void       { $this->resetPage(); $this->clearSelected(); }
+    public function updatedOperator(): void   { $this->resetPage(); $this->clearSelected(); }
+
+    public function toggleStatus(int $id): void
+    {
+        $product = LoketbayarProduct::findOrFail($id);
+        $product->update(['is_active' => !$product->is_active]);
+    }
+
+    public function toggleSelectAll(): void
+    {
+        $pageIdsStr  = array_map('strval', $this->pageIds);
+        $allSelected = !empty($pageIdsStr) && empty(array_diff($pageIdsStr, $this->selected));
+        if ($allSelected) {
+            $this->selected = array_values(array_diff($this->selected, $pageIdsStr));
+        } else {
+            $this->selected = array_values(array_unique(array_merge($this->selected, $pageIdsStr)));
+        }
+    }
+
+    public function clearSelected(): void
+    {
+        $this->selected     = [];
+        $this->bulkCategory = '';
+        $this->bulkOperator = '';
+    }
+
+    public function bulkMoveCategory(): void
+    {
+        if (empty($this->selected) || empty($this->bulkCategory)) return;
+        $count    = count($this->selected);
+        $category = $this->bulkCategory;
+        LoketbayarProduct::whereIn('id', $this->selected)->update(['category' => $category]);
+        $this->loadCategories();
+        $this->selected     = [];
+        $this->bulkCategory = '';
+        $this->dispatch('toast', message: "{$count} produk berhasil dipindahkan ke kategori '{$category}'.");
+    }
+
+    public function shiftSelect(array $ids): void
+    {
+        $this->selected = array_values(
+            array_unique(array_merge($this->selected, array_map('strval', $ids)))
+        );
+    }
+
+    public function updateCategory(int $id, string $value): void
+    {
+        $product = LoketbayarProduct::findOrFail($id);
+        $trimmed = trim($value);
+        $product->update([
+            'category'   => $trimmed !== '' ? $trimmed : null,
+            'group_name' => $trimmed !== '' ? $trimmed : null,
+        ]);
+        $this->loadCategories();
+    }
+
+    public function updateOperator(int $id, string $value): void
+    {
+        $product = LoketbayarProduct::findOrFail($id);
+        $product->update(['operator_name' => $value !== '' ? $value : null]);
+    }
+
+    public function updateProductName(int $id, string $value): void
+    {
+        $product = LoketbayarProduct::findOrFail($id);
+        $trimmed = trim($value);
+        $product->update(['custom_name' => $trimmed !== '' ? $trimmed : null]);
+    }
+
+    public function updateCustomPrice(int $id, string $value): void
+    {
+        $product = LoketbayarProduct::findOrFail($id);
+        $num = $value !== '' ? (float) str_replace(['.', ','], ['', '.'], $value) : null;
+        $product->update(['custom_price' => $num > 0 ? $num : null]);
+    }
+
+    public function bulkAssignOperator(): void
+    {
+        if (empty($this->selected) || empty($this->bulkOperator)) return;
+        $count    = count($this->selected);
+        $operator = $this->bulkOperator;
+        LoketbayarProduct::whereIn('id', $this->selected)->update(['operator_name' => $operator]);
+        $this->selected     = [];
+        $this->bulkOperator = '';
+        $this->dispatch('toast', message: "{$count} produk berhasil di-assign ke operator '{$operator}'.");
+    }
+
+    // ── Add Product ─────────────────────────────────────────────────────────
+
+    public function openAddModal(): void
+    {
+        $this->newCode      = '';
+        $this->newName      = '';
+        $this->newCategory  = '';
+        $this->newOperator  = '';
+        $this->newPrice     = '';
+        $this->newAdmin     = '0';
+        $this->newFee       = '0';
+        $this->newCmd       = 'prepaid';
+        $this->newPriceLevel1 = '';
+        $this->newPriceLevel2 = '';
+        $this->newPriceLevel3 = '';
+        $this->newPromoPrice  = '';
+        $this->newPromoStart  = '';
+        $this->newPromoEnd    = '';
+        $this->newIsActive  = true;
+        $this->showAddModal = true;
+    }
+
+    public function saveNewProduct(): void
+    {
+        $this->validate([
+            'newCode' => 'required|string|max:100|unique:loketbayar_products,product_code',
+            'newName' => 'required|string|max:255',
+            'newPrice'=> 'required|numeric|min:0',
+            'newAdmin'=> 'nullable|numeric|min:0',
+            'newFee'  => 'nullable|numeric|min:0',
+        ], [
+            'newCode.required'  => 'Kode produk wajib diisi.',
+            'newCode.unique'    => 'Kode produk sudah ada.',
+            'newName.required'  => 'Nama produk wajib diisi.',
+            'newPrice.required' => 'Harga wajib diisi.',
+            'newPrice.numeric'  => 'Harga harus berupa angka.',
+        ]);
+
+        $category  = trim($this->newCategory);
+        $groupName = $category;
+
+        LoketbayarProduct::create([
+            'product_code'   => trim($this->newCode),
+            'product_name'   => trim($this->newName),
+            'category'       => $category ?: null,
+            'group_name'     => $groupName ?: null,
+            'operator_name'  => trim($this->newOperator) ?: null,
+            'price'          => (float) str_replace([',','.'], ['','.'], $this->newPrice),
+            'price_level_1'  => $this->newPriceLevel1 !== '' ? (float) str_replace([',','.'], ['','.'], $this->newPriceLevel1) : null,
+            'price_level_2'  => $this->newPriceLevel2 !== '' ? (float) str_replace([',','.'], ['','.'], $this->newPriceLevel2) : null,
+            'price_level_3'  => $this->newPriceLevel3 !== '' ? (float) str_replace([',','.'], ['','.'], $this->newPriceLevel3) : null,
+            'promo_price'    => $this->newPromoPrice !== '' ? (float) str_replace([',','.'], ['','.'], $this->newPromoPrice) : null,
+            'promo_start_date' => $this->newPromoStart ?: null,
+            'promo_end_date' => $this->newPromoEnd ?: null,
+            'admin'          => (float) ($this->newAdmin ?: 0),
+            'fee'            => (float) ($this->newFee ?: 0),
+            'cmd'            => $this->newCmd,
+            'is_active'      => $this->newIsActive,
+        ]);
+
+        $this->showAddModal = false;
+        $this->loadCategories();
+        $this->dispatch('toast', message: "Produk '" . trim($this->newCode) . "' berhasil ditambahkan.");
+    }
+
+    // ── Delete All ──────────────────────────────────────────────────────────
+
+    public function requestDeleteAll(): void
+    {
+        $this->confirmDeleteAll = true;
+    }
+
+    public function cancelDeleteAll(): void
+    {
+        $this->confirmDeleteAll = false;
+    }
+
+    public function deleteAllProducts(): void
+    {
+        LoketbayarProduct::truncate();
+        $this->confirmDeleteAll = false;
+        $this->loadCategories();
+        $this->dispatch('toast', message: 'Semua produk Loket Bayar berhasil dihapus.');
+    }
+
+    // ── CSV Import ───────────────────────────────────────────────────────────
+
+    // ── Duplicate Management ────────────────────────────────────────────────
+
+    public function toggleDuplicates(): void
+    {
+        $this->showDuplicates = !$this->showDuplicates;
+        $this->resetPage();
+        $this->clearSelected();
+    }
+
+    public function requestDeleteDuplicates(): void
+    {
+        $this->confirmDeleteDuplicates = true;
+    }
+
+    public function cancelDeleteDuplicates(): void
+    {
+        $this->confirmDeleteDuplicates = false;
+    }
+
+    public function deleteDuplicates(): void
+    {
+        // Keep the first (lowest id) for each product_code, delete the rest
+        $duplicateCodes = LoketbayarProduct::select('product_code')
+            ->groupBy('product_code')
+            ->havingRaw('COUNT(*) > 1')
+            ->pluck('product_code');
+
+        $deleted = 0;
+        foreach ($duplicateCodes as $code) {
+            $keepId = LoketbayarProduct::where('product_code', $code)
+                ->orderBy('id')
+                ->value('id');
+
+            $deleted += LoketbayarProduct::where('product_code', $code)
+                ->where('id', '!=', $keepId)
+                ->delete();
+        }
+
+        $this->confirmDeleteDuplicates = false;
+        $this->showDuplicates = false;
+        $this->loadCategories();
+        $this->dispatch('toast', message: "{$deleted} produk duplikat berhasil dihapus.");
+    }
+
+    // ── CSV Import (continued) ──────────────────────────────────────────────
+
+    public function updatedCsvFile(): void
+    {
+        $this->importRows   = [];
+        $this->importErrors = [];
+        $this->importReady  = false;
+
+        if (!$this->csvFile) return;
+
+        // Build maps from ppob_categories via product_type_filter
+        $cats   = PpobCategory::whereNotNull('product_type_filter')->whereNotNull('category')->get();
+        $catMap = $cats->pluck('category', 'product_type_filter')
+                       ->map(fn ($c) => strtoupper(trim($c)))->toArray(); // flag → lbCategory
+        $cmdMap = $cats->pluck('cmd', 'product_type_filter')
+                       ->map(fn ($c) => strtolower(trim($c)))->toArray(); // flag → cmd
+
+        $path   = $this->csvFile->getRealPath();
+        $handle = fopen($path, 'r');
+        if (!$handle) { $this->importErrors[] = 'Gagal membaca file.'; return; }
+
+        $headers = array_map('trim', fgetcsv($handle));
+        $required = ['product_code', 'product_name'];
+        $missing  = array_diff($required, $headers);
+        if (!empty($missing)) {
+            $this->importErrors[] = 'Kolom wajib tidak ditemukan: ' . implode(', ', $missing);
+            fclose($handle);
+            return;
+        }
+
+        $rows   = [];
+        $errors = [];
+        $line   = 1;
+        $skippedEmpty = 0;
+        $headerCount  = count($headers);
+
+        while (($data = fgetcsv($handle)) !== false) {
+            $line++;
+            if (count(array_filter($data, fn($v) => trim($v) !== '')) === 0) {
+                $skippedEmpty++;
+                continue;
+            }
+
+            // Ensure $data has exactly the same count as $headers
+            $data = array_slice(array_pad($data, $headerCount, ''), 0, $headerCount);
+            $row  = array_combine($headers, $data);
+
+            $productType = trim($row['product_type'] ?? '');
+            $category    = strtoupper(trim($row['category'] ?? ''));
+            $groupName   = strtoupper(trim($row['group_name'] ?? ''));
+            $cmd         = strtolower(trim($row['cmd'] ?? ''));
+
+            // Auto-resolve from product_type flag
+            if ($productType) {
+                if (!$category)  $category = $catMap[$productType] ?? '';
+                if (!$cmd)       $cmd      = $cmdMap[$productType] ?? 'prepaid';
+            }
+            if (!$cmd) $cmd = 'prepaid';
+            if (!$groupName && $category) $groupName = $category;
+
+            $rowErrors = [];
+            if (empty(trim($row['product_code']))) $rowErrors[] = 'product_code kosong';
+            if (empty(trim($row['product_name']))) $rowErrors[] = 'product_name kosong';
+            $priceRaw = str_replace([',','.'], ['',''], $row['price'] ?? '');
+            $adminRaw = str_replace([',','.'], ['',''], $row['admin'] ?? '');
+            if ($priceRaw !== '' && !is_numeric($priceRaw)) $rowErrors[] = 'price tidak valid';
+            if ($adminRaw !== '' && !is_numeric($adminRaw)) $rowErrors[] = 'admin tidak valid';
+
+            if (!empty($rowErrors)) {
+                $errors[] = "Baris {$line}: " . implode(', ', $rowErrors);
+                continue;
+            }
+
+            $rows[] = [
+                'product_code'  => trim($row['product_code']),
+                'product_name'  => trim($row['product_name']),
+                'category'      => $category,
+                'group_name'    => $groupName,
+                'operator_name' => trim($row['operator_name'] ?? '') ?: null,
+                'product_type'  => $productType ?: null,
+                'price'         => $priceRaw !== '' ? (float)($priceRaw) : 0,
+                'admin'         => $adminRaw !== '' ? (float)($adminRaw) : 0,
+                'fee'           => (function() use ($row) {
+                    $v = str_replace([',','.'], ['',''], $row['fee'] ?? '');
+                    return $v !== '' && is_numeric($v) ? (float)$v : 0;
+                })(),
+                'cmd'           => $cmd,
+                'is_active'     => true,
+            ];
+        }
+        fclose($handle);
+
+        \Log::info('CSV Import Debug', [
+            'total_lines_read'  => $line - 1,
+            'rows_parsed'       => count($rows),
+            'rows_with_errors'  => count($errors),
+            'rows_empty'        => $skippedEmpty,
+            'header_count'      => $headerCount,
+            'headers'           => $headers,
+        ]);
+
+        // Deteksi warning per baris
+        $codeCounts = array_count_values(array_column($rows, 'product_code'));
+        foreach ($rows as &$r) {
+            $w = [];
+            if (($codeCounts[$r['product_code']] ?? 1) > 1) $w[] = 'duplikat';
+            if (empty($r['category']))                       $w[] = 'kategori_tidak_cocok';
+            if (empty($r['operator_name']))                  $w[] = 'operator_kosong';
+            $r['_warnings'] = $w;
+        }
+        unset($r);
+
+        $this->importRows   = $rows;
+        $this->importErrors = $errors;
+        $this->importReady  = count($rows) > 0;
+    }
+
+    public function confirmImport(): void
+    {
+        if (empty($this->importRows)) return;
+
+        $now = now();
+        $chunks = array_chunk($this->importRows, 200);
+        foreach ($chunks as $chunk) {
+            foreach ($chunk as &$row) {
+                unset($row['_warnings']); // strip preview-only key
+                $row['created_at'] = $now;
+                $row['updated_at'] = $now;
+            }
+            LoketbayarProduct::upsert($chunk, ['product_code'], [
+                'product_name','category','group_name','operator_name',
+                'product_type','price','admin','fee','cmd','is_active','updated_at',
+            ]);
+        }
+
+        $count = count($this->importRows);
+        $this->importRows   = [];
+        $this->importErrors = [];
+        $this->importReady  = false;
+        $this->csvFile      = null;
+        $this->loadCategories();
+        $this->dispatch('toast', message: "{$count} produk berhasil diimport.");
+    }
+
+    public function cancelImport(): void
+    {
+        $this->importRows   = [];
+        $this->importErrors = [];
+        $this->importReady  = false;
+        $this->csvFile      = null;
+    }
+
+    // ── Render ───────────────────────────────────────────────────────────────
+
+    // ── Price Levels ────────────────────────────────────────────────────────
+
+    public function updatePriceLevel1(int $id, string $value): void
+    {
+        $product = LoketbayarProduct::findOrFail($id);
+        $num = $value !== '' ? (float) str_replace(['.', ','], ['', '.'], $value) : null;
+        $product->update(['price_level_1' => $num > 0 ? $num : null]);
+    }
+
+    public function updatePriceLevel2(int $id, string $value): void
+    {
+        $product = LoketbayarProduct::findOrFail($id);
+        $num = $value !== '' ? (float) str_replace(['.', ','], ['', '.'], $value) : null;
+        $product->update(['price_level_2' => $num > 0 ? $num : null]);
+    }
+
+    public function updatePriceLevel3(int $id, string $value): void
+    {
+        $product = LoketbayarProduct::findOrFail($id);
+        $num = $value !== '' ? (float) str_replace(['.', ','], ['', '.'], $value) : null;
+        $product->update(['price_level_3' => $num > 0 ? $num : null]);
+    }
+
+    // ── Promo ───────────────────────────────────────────────────────────────
+
+    public function clearPromo(int $id): void
+    {
+        $product = LoketbayarProduct::findOrFail($id);
+        $product->update([
+            'promo_price'      => null,
+            'promo_start_date' => null,
+            'promo_end_date'   => null,
+        ]);
+        $this->dispatch('toast', message: "Promo '{$product->product_code}' berhasil dihapus.");
+    }
+
+    // ── Single Delete ───────────────────────────────────────────────────────
+
+    public function confirmDelete(int $id): void
+    {
+        $this->confirmDeleteId = $id;
+    }
+
+    public function deleteProduct(): void
+    {
+        if (!$this->confirmDeleteId) return;
+
+        $product = LoketbayarProduct::find($this->confirmDeleteId);
+        if ($product) {
+            $code = $product->product_code;
+            $product->delete();
+            $this->loadCategories();
+            $this->dispatch('toast', message: "Produk '{$code}' berhasil dihapus.");
+        }
+
+        $this->confirmDeleteId = null;
+    }
+
+    public function cancelDelete(): void
+    {
+        $this->confirmDeleteId = null;
+    }
+
+    // ── Bulk Delete ─────────────────────────────────────────────────────────
+
+    public function bulkDeleteSelected(): void
+    {
+        if (empty($this->selected)) return;
+
+        $count = count($this->selected);
+        LoketbayarProduct::whereIn('id', $this->selected)->delete();
+        $this->selected = [];
+        $this->loadCategories();
+        $this->dispatch('toast', message: "{$count} produk berhasil dihapus.");
+    }
+
+    // ── Bulk Pricing ─────────────────────────────────────────────────────────
+
+    public function openBulkPricingModal(): void
+    {
+        if (empty($this->selected)) return;
+
+        $this->bulkPricingMode      = 'percentage';
+        $this->bulkPricingAction    = 'add';
+        $this->bulkPricingValue     = '';
+        $this->bulkApplyLevel1      = true;
+        $this->bulkApplyLevel2      = true;
+        $this->bulkApplyLevel3      = true;
+        $this->showBulkPricingModal = true;
+    }
+
+    public function saveBulkPricing(): void
+    {
+        if (empty($this->selected) || $this->bulkPricingValue === '') {
+            return;
+        }
+
+        $value = (float) str_replace(['.', ','], ['', '.'], $this->bulkPricingValue);
+
+        foreach ($this->selected as $id) {
+            $product = LoketbayarProduct::find($id);
+            if (!$product) continue;
+
+            $updates = [];
+
+            // Level 1
+            if ($this->bulkApplyLevel1) {
+                $updates['price_level_1'] = $this->calculateNewPrice($product->price_level_1 ?? $product->price, $value);
+            }
+
+            // Level 2
+            if ($this->bulkApplyLevel2) {
+                $updates['price_level_2'] = $this->calculateNewPrice($product->price_level_2 ?? $product->price, $value);
+            }
+
+            // Level 3
+            if ($this->bulkApplyLevel3) {
+                $updates['price_level_3'] = $this->calculateNewPrice($product->price_level_3 ?? $product->price, $value);
+            }
+
+            if (!empty($updates)) {
+                $product->update($updates);
+            }
+        }
+
+        $this->showBulkPricingModal = false;
+        $this->loadCategories();
+        $this->dispatch('toast', message: count($this->selected) . ' produk berhasil diupdate.');
+    }
+
+    private function calculateNewPrice(float $original, float $value): float
+    {
+        $new = match ($this->bulkPricingMode) {
+            'percentage' => match ($this->bulkPricingAction) {
+                'add'      => $original * (1 + $value / 100),
+                'subtract' => $original * (1 - $value / 100),
+                'replace'  => $original * ($value / 100),
+                default    => $original,
+            },
+            'fixed' => match ($this->bulkPricingAction) {
+                'add'      => $original + $value,
+                'subtract' => $original - $value,
+                'replace'  => $value,
+                default    => $original,
+            },
+            default => $original,
+        };
+
+        return max(0, $new);
+    }
+
+    public function closeBulkPricingModal(): void
+    {
+        $this->showBulkPricingModal = false;
+    }
+
+    // ── Bulk Promo ──────────────────────────────────────────────────────────
+
+    public function openPromoModal(): void
+    {
+        if (empty($this->selected)) return;
+
+        $this->bulkPromoType  = 'fixed';
+        $this->bulkPromoValue = '';
+        $this->bulkPromoStart = '';
+        $this->bulkPromoEnd   = '';
+        $this->showPromoModal = true;
+    }
+
+    public function savePromo(): void
+    {
+        if (empty($this->selected) || $this->bulkPromoValue === '') {
+            return;
+        }
+
+        $value = (float) str_replace(['.', ','], ['', '.'], $this->bulkPromoValue);
+
+        foreach ($this->selected as $id) {
+            $product = LoketbayarProduct::find($id);
+            if (!$product) continue;
+
+            $promoPrice = $this->bulkPromoType === 'percentage'
+                ? $product->price * (1 - $value / 100)
+                : $value;
+
+            $product->update([
+                'promo_price'      => max(0, $promoPrice),
+                'promo_start_date' => $this->bulkPromoStart ?: null,
+                'promo_end_date'   => $this->bulkPromoEnd ?: null,
+            ]);
+        }
+
+        $this->showPromoModal = false;
+        $this->dispatch('toast', message: count($this->selected) . ' produk berhasil diset promo.');
+    }
+
+    public function closePromoModal(): void
+    {
+        $this->showPromoModal = false;
+    }
+
+
+    public function render()
+    {
+        $query = LoketbayarProduct::query();
+
+        if ($this->search !== '') {
+            $s = $this->search;
+            $query->where(function ($q) use ($s) {
+                $q->where('product_name', 'like', "%{$s}%")
+                  ->orWhere('product_code', 'like', "%{$s}%")
+                  ->orWhere('group_name', 'like', "%{$s}%");
+            });
+        }
+
+        if ($this->category !== '') $query->whereRaw('LOWER(category) = LOWER(?)', [$this->category]);
+        if ($this->cmd !== '')      $query->where('cmd', $this->cmd);
+        if ($this->operator !== '') $query->where('operator_name', $this->operator);
+
+        // Filter: show only duplicate product_codes
+        if ($this->showDuplicates) {
+            $dupCodes = LoketbayarProduct::select('product_code')
+                ->groupBy('product_code')
+                ->havingRaw('COUNT(*) > 1')
+                ->pluck('product_code');
+            $query->whereIn('product_code', $dupCodes);
+        }
+
+        $products = $query->orderBy('category')->orderBy('product_name')->paginate($this->perPage);
+
+        $this->pageIds = $products->pluck('id')->toArray();
+        $pageIdsStr    = array_map('strval', $this->pageIds);
+        $selectAll     = !empty($this->pageIds) && empty(array_diff($pageIdsStr, $this->selected));
+
+        $totalProducts  = LoketbayarProduct::count();
+        $activeProducts = LoketbayarProduct::where('is_active', true)->count();
+
+        // Duplicate stats
+        $duplicateCodes = LoketbayarProduct::select('product_code')
+            ->groupBy('product_code')
+            ->havingRaw('COUNT(*) > 1')
+            ->pluck('product_code');
+        $duplicateCodeCount = $duplicateCodes->count();
+        $duplicateProductCount = $duplicateCodeCount > 0
+            ? LoketbayarProduct::whereIn('product_code', $duplicateCodes)->count() - $duplicateCodeCount
+            : 0;
+
+        return view('livewire.admin.products.loket-bayar', [
+            'operators'             => $this->operators,
+            'products'              => $products,
+            'totalProducts'         => $totalProducts,
+            'activeProducts'        => $activeProducts,
+            'selectAll'             => $selectAll,
+            'duplicateCodeCount'    => $duplicateCodeCount,
+            'duplicateProductCount' => $duplicateProductCount,
+        ]);
+    }
+}

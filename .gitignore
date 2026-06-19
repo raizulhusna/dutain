@@ -1,0 +1,13 @@
+/vendor
+/node_modules
+/public/storage
+/storage/*.key
+/storage/*.json
+storage/firebase-service-account.json
+.env
+.env.backup
+.phpunit.result.cache
+auth.json
+google-services.json
+/.idea
+/.vscode
